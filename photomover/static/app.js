@@ -1071,8 +1071,15 @@ const SIMPLE_ACTS = {
     await api("/api/auth/signout", { body: {} });
   },
   pick: async () => {
-    toast("A window to choose the folder is opening — it may appear behind this browser.", 8000);
-    const d = await api("/api/sources/pick", { body: {} });
+    if (STATE && STATE.platform === "darwin") toast("A window to choose the folder is opening — it may appear behind this browser.", 8000);
+    let d = await api("/api/sources/pick", { body: {} });
+    if (d.error && STATE && STATE.platform !== "darwin") {
+      // No Mac folder window here (e.g. testing on a Windows PC): ask for the path instead.
+      const path = window.prompt("Type the folder path (on a Windows PC, drive D: is /mnt/d):", "/mnt/d/");
+      if (!path) return;
+      const r = await api("/api/sources/add", { body: { path: path.trim() } });
+      d = { error: null, results: [r] };
+    }
     if (d.error) toast(d.error, 9000);
     for (const r of d.results || []) toast(r.message, 8000);
     // A newly added folder is listed straight away; look through it without another click.

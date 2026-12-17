@@ -67,3 +67,16 @@ def test_app_finds_tools_in_own_folder(tmp_path, monkeypatch):
     assert media.exiftool_path() == str(tmp_path / "tools" / media.EXIFTOOL_DIR / "exiftool")
     assert fixers.ffmpeg_path() == str(tmp_path / "tools" / "bin" / "ffmpeg")
     assert media.ffprobe_path() == str(tmp_path / "tools" / "bin" / "ffprobe")
+
+
+def test_memory_keyring_only_when_asked(monkeypatch):
+    from photomover import auth
+    store = auth.SecretStore("photomover-test")
+    monkeypatch.setenv("PHOTOMOVER_MEMORY_KEYRING", "1")
+    monkeypatch.setattr(auth.sys, "platform", "linux")
+    store.set("cid", "tok")
+    assert store.get("cid") == "tok" and "memory only" in auth.keychain_backend_name()
+    store.delete("cid")
+    assert store.get("cid") is None
+    monkeypatch.setattr(auth.sys, "platform", "darwin")   # never on a Mac
+    assert not auth.memory_keyring_enabled()

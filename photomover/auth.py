@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
@@ -111,6 +112,30 @@ def client_id_hint(cid: str) -> str:
 # ---------------------------------------------------------------------------- keychain
 
 
+class _MemoryKeyring:
+    """Test-only stand-in for the Keychain on a Windows PC (WSL), which has none. Keeps the sign-in
+    in memory only (never on disk), so it is forgotten when Photo Mover quits. Never used on a Mac."""
+
+    def __init__(self) -> None:
+        self._d: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, user: str) -> str | None:
+        return self._d.get((service, user))
+
+    def set_password(self, service: str, user: str, token: str) -> None:
+        self._d[(service, user)] = token
+
+    def delete_password(self, service: str, user: str) -> None:
+        self._d.pop((service, user), None)
+
+
+_MEMORY_KEYRING = _MemoryKeyring()
+
+
+def memory_keyring_enabled() -> bool:
+    return os.environ.get("PHOTOMOVER_MEMORY_KEYRING") == "1" and sys.platform != "darwin"
+
+
 class SecretStore:
     """Refresh token in the macOS Keychain (via keyring). Never written to plain files."""
 
@@ -119,6 +144,8 @@ class SecretStore:
 
     @staticmethod
     def _keyring() -> Any:
+        if memory_keyring_enabled():
+            return _MEMORY_KEYRING
         try:
             import keyring
             from keyring.backends import fail
@@ -157,6 +184,8 @@ class SecretStore:
 
 
 def keychain_backend_name() -> str:
+    if memory_keyring_enabled():
+        return "memory only (test mode on a Windows PC; sign in again after each restart)"
     try:
         import keyring
         kr = keyring.get_keyring()
