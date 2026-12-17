@@ -56,7 +56,7 @@ cd "$APP_DIR" || {
     pause_and_exit 1
 }
 
-if [ "$(uname)" != "Darwin" ]; then
+if [ "$(uname)" != "Darwin" ] && ! grep -qi microsoft /proc/version 2>/dev/null; then
     echo "Note: this launcher is meant for macOS (continuing anyway)."
 fi
 # Test mode on a Windows PC (WSL): drives are under /mnt (D: is /mnt/d), there is no Keychain (the

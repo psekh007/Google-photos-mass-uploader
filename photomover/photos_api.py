@@ -504,8 +504,18 @@ class PhotosClient:
                 meta = mi.get("mediaMetadata") or {}
                 video = meta.get("video")
                 if video is not None:
-                    state = str(video.get("status") or "UNSPECIFIED").upper()
-                    out.append(GetResult(mid, True, state == "READY", state))
+                    raw = video.get("status")
+                    state = str(raw or "").upper()
+                    if state == "PROCESSING":
+                        log.info("batchGet: video %s still processing (fields: %s)", mid[:12], ",".join(sorted(video)))
+                    if state in ("PROCESSING", "FAILED", "READY"):
+                        out.append(GetResult(mid, True, state == "READY", state))
+                    else:
+                        # Google returned the item but no processing status (or an unknown one).
+                        # The video is in the library; only an explicit PROCESSING/FAILED holds it back.
+                        log.info("batchGet: video %s has status %r (fields: %s); counting it as present",
+                                 mid[:12], raw, ",".join(sorted(video)))
+                        out.append(GetResult(mid, True, True, "READY"))
                 else:
                     out.append(GetResult(mid, True, True, "READY"))
             else:

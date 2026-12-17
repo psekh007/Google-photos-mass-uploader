@@ -970,13 +970,17 @@ function simpleModel(d) {
     }
     if (v && v.state === "unverified" && v.processing && v.verified) {
       m.title = "Almost there"; m.ring = 1; m.ringOpts = { done: true, icon: "cloud" };
-      m.msg = `Google is still processing ${hn(v.processing)} video(s). Check again in a little while.`;
-      m.acts.push(["verify", "Check again"]);
+      m.msg = `Everything is uploaded. Google is still preparing ${hn(v.processing)} video(s); that can take up to an hour.`;
+      m.hint = "Photo Mover checks again by itself every 10 minutes while this page is open.";
+      m.acts.push(["verify", "Check now", true]);
+      autoRecheck(d);
       return m;
     }
     if (v && v.state === "green") {
       m.title = "All done!"; m.ring = 1; m.ringOpts = { done: true, icon: "check" };
       m.msg = `All ${hn(pr.uploaded_files)} photos and videos are safely in Google Photos, checked one by one.`;
+      const known = s.flags && s.flags.matched_existing ? s.flags.matched_existing.count : 0;
+      if (known) m.hint = `${hn(known)} of them were already in your Google Photos, so Google kept the copy it had.`;
       m.acts.push(["pick", "Add more photos…", true], ["report", "Save a report", true]);
       return m;
     }
@@ -993,6 +997,14 @@ function simpleModel(d) {
   m.hint = again ? "It picks up exactly where it stopped." : "Large libraries take a few days. You can pause at any time.";
   m.acts.push(["upload", again ? "Continue" : "Start moving photos"]);
   return m;
+}
+
+// While Google is still preparing videos, check again now and then (one Google request per 50 files).
+let lastAutoCheck = Date.now();
+function autoRecheck(d) {
+  if (d.job.running || (d.upload && d.upload.running) || Date.now() - lastAutoCheck < 10 * 60 * 1000) return;
+  lastAutoCheck = Date.now();
+  api("/api/verify", { body: {} }).catch(() => { /* busy: try again next time */ });
 }
 
 function renderSimple(d) {
@@ -1075,7 +1087,7 @@ const SIMPLE_ACTS = {
     let d = await api("/api/sources/pick", { body: {} });
     if (d.error && STATE && STATE.platform !== "darwin") {
       // No Mac folder window here (e.g. testing on a Windows PC): ask for the path instead.
-      const path = window.prompt("Type the folder path (on a Windows PC, drive D: is /mnt/d):", "/mnt/d/");
+      const path = window.prompt("Type or paste the folder path (for example C:\\Users\\you\\Pictures\\photos):", "");
       if (!path) return;
       const r = await api("/api/sources/add", { body: { path: path.trim() } });
       d = { error: null, results: [r] };

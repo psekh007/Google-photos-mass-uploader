@@ -93,3 +93,27 @@ def test_open_url_uses_windows_browser_in_wsl(monkeypatch):
     monkeypatch.setattr(mac.subprocess, "run", lambda args, **kw: calls.append(args) or R())
     assert mac.open_url("http://127.0.0.1:1/?t=abc_-1")
     assert calls[0][:4] == ["cmd.exe", "/c", "start", ""] and calls[0][4].endswith("?t=abc_-1")
+
+
+def test_windows_paths_convert_for_wsl():
+    from photomover import mac
+    assert mac.windows_to_wsl_path(r'"C:\Users\me\Pictures\photo test"') == "/mnt/c/Users/me/Pictures/photo test"
+    assert mac.windows_to_wsl_path("D:\\") == "/mnt/d/"
+    assert mac.windows_to_wsl_path("/mnt/c/x") == "/mnt/c/x"
+
+
+def test_video_without_status_counts_as_present():
+    from photomover import photos_api
+
+    class C(photos_api.PhotosClient):
+        def __init__(self):
+            self.ep = {"photos": "x"}
+
+        def _json(self, *a, **k):
+            return {"mediaItemResults": [
+                {"mediaItem": {"id": "a", "mediaMetadata": {"video": {"fps": 30}}}},
+                {"mediaItem": {"id": "b", "mediaMetadata": {"video": {"status": "PROCESSING"}}}},
+                {"mediaItem": {"id": "c", "mediaMetadata": {"video": {"status": "READY"}}}}]}
+
+    r = C().batch_get(["a", "b", "c"])
+    assert [(x.processed, x.state) for x in r] == [(True, "READY"), (False, "PROCESSING"), (True, "READY")]

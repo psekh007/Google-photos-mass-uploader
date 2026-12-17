@@ -352,6 +352,8 @@ class KeepAwake:
 
 def choose_folders() -> tuple[list[str], str | None]:
     """Native multi-select folder picker via osascript. Returns (paths, error)."""
+    if is_wsl():
+        return _choose_folder_windows()
     if not shutil.which("osascript"):
         return [], "The native folder picker is only available on macOS. Type the folder path instead."
     script = (
@@ -376,6 +378,34 @@ def choose_folders() -> tuple[list[str], str | None]:
         return [], f"Folder picker failed: {err.strip()[:300]}"
     paths = [p for p in r.stdout.decode("utf-8", "replace").splitlines() if p.strip()]
     return paths, None
+
+
+def _choose_folder_windows() -> tuple[list[str], str | None]:
+    """Test mode on a Windows PC: the Windows folder window, converted to a /mnt/... path."""
+    ps = ("Add-Type -AssemblyName System.Windows.Forms; "
+          "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+          "$d.Description = 'Choose the folder with your photos'; "
+          "$w = New-Object System.Windows.Forms.Form -Property @{TopMost=$true}; "
+          "if ($d.ShowDialog($w) -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }")
+    try:
+        r = run_cmd(["powershell.exe", "-NoProfile", "-STA", "-Command", ps], timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [], f"Folder window failed: {e}. Type the folder path instead."
+    win = r.stdout.decode("utf-8", "replace").strip()
+    if r.returncode != 0:
+        return [], "Folder window failed: " + r.stderr.decode("utf-8", "replace").strip()[:300]
+    if not win:
+        return [], None  # cancelled
+    return [windows_to_wsl_path(win)], None
+
+
+def windows_to_wsl_path(p: str) -> str:
+    """'C:\\Users\\me\\Pictures' (or with quotes, as Explorer's 'Copy as path' gives) -> '/mnt/c/Users/me/Pictures'."""
+    p = p.strip().strip('"').strip()
+    if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
+        rest = p[2:].replace("\\", "/").lstrip("/")
+        return f"/mnt/{p[0].lower()}/" + rest
+    return p
 
 
 def notify(title: str, message: str) -> None:

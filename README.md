@@ -101,6 +101,13 @@ exiftool or ffmpeg from Homebrew, those are used instead.
 
 ---
 
+### Undoing a test upload
+To remove a test from Google Photos, open the album in Google Photos and delete the **album** (the photos
+stay in the library), or remove photos one by one *only* if you're sure they were new. Don't select all
+photos in the album and move them to the bin: if a photo was already in your Google Photos before
+(for example from a phone backup), Google reuses that same photo, and binning it from the album bins
+your original too. On the "All done" screen Photo Mover says how many were already there.
+
 ## If something goes wrong
 
 | Problem | What to do |
@@ -169,6 +176,21 @@ It finds exactly the same duplicates as hashing everything, but reads a small fr
 (Settings → "Fingerprint every file" turns full hashing on.)
 
 ---
+
+## Testing on a Windows PC (developers/testers only)
+The app is for macOS, but it runs in a test mode inside WSL (Linux on Windows). Notes from real tests:
+
+* In an administrator PowerShell: `wsl --install`, then restart. After the restart Ubuntu may **not**
+  open by itself: open **Ubuntu** from the Start menu once (that finishes the install) and create a user.
+* Ubuntu may not have `unzip`: `python3 -m zipfile -e photo-mover.zip .` works without it.
+* Start: `cd photo-mover && bash "Photo Mover.command"`. The window says "Windows test mode", the
+  Windows browser opens, and *Choose folder…* opens the Windows folder window (`C:\...` paths can also be
+  typed or pasted). The Google sign-in is kept in memory only, so sign in again after each restart.
+* Folders synced by Phone Link or OneDrive can hold online-only placeholders that can't be read
+  ("The cloud file provider is not running"). Use folders with real local copies.
+* ffmpeg is not installed automatically on Linux. To test videos over 10 GB: `sudo apt install -y ffmpeg`.
+* Never attach the Google client file (`client_secret….json`) to a chat. It holds a secret. Pick it
+  in the app instead.
 
 ## For developers
 

@@ -318,6 +318,8 @@ def create_app(st: AppState) -> FastAPI:
         path = str(body.get("path") or "")
         if not path:
             raise HTTPException(400, "path required")
+        if mac.is_wsl():  # test mode on a Windows PC: accept C:\... paths too
+            path = mac.windows_to_wsl_path(path)
         r = await run_in_threadpool(scanner.add_source, st.db, path)
         st.invalidate()
         return asdict(r)
