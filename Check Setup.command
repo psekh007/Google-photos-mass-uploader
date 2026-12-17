@@ -1,7 +1,8 @@
 #!/bin/bash
 # Double-click to run Photo Mover's setup checks and self-test, then make a
 # diagnostics file you can send to whoever is helping you.
-DIR="$(cd "$(dirname "$0")" && pwd)"
+unset CDPATH
+DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 export PM_NO_PAUSE=1
 bash "$DIR/Photo Mover.command" doctor < /dev/null
 echo

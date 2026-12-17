@@ -576,8 +576,14 @@ def cmd_ui(args: argparse.Namespace) -> int:
     def handle_exit(sig: int, frame: Any) -> None:
         st.stopping.set()
         orig_handle_exit(sig, frame)
+        # uvicorn re-raises the signal after its own shutdown, which for SIGTERM kills the process
+        # before our clean shutdown (stop uploads, restore sleep settings, backup) can run.
+        server._captured_signals.clear()
 
     server.handle_exit = handle_exit  # type: ignore[method-assign]
+    # Closing the Terminal window sends SIGHUP: treat it like Quit (uvicorn doesn't handle it).
+    with contextlib.suppress(AttributeError, ValueError):
+        signal.signal(signal.SIGHUP, handle_exit)
 
     def announce() -> None:
         for _ in range(200):
@@ -603,12 +609,16 @@ def cmd_ui(args: argparse.Namespace) -> int:
     try:
         server.run(sockets=[sock])
     finally:
+        # Once the Terminal window is closed, writing to it fails: never let that stop the shutdown.
+        with contextlib.suppress(Exception):
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
         timer.stop()
         clean_shutdown(st)
         uf.unlink(missing_ok=True)
         with contextlib.suppress(Exception):
             lock.close()
-        print("Photo Mover stopped. Progress is saved.")
+        with contextlib.suppress(OSError):
+            print("Photo Mover stopped. Progress is saved.")
     return 0
 
 

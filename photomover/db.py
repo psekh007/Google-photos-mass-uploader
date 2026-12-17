@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import gzip
 import json
 import logging
 import os
@@ -81,7 +82,7 @@ def check_transition(old: str, new: str) -> None:
 # --------------------------------------------------------------------------- reasons / flags
 
 REASONS = {
-    "too_big_video": "Video larger than 10 GB (can be split - Milestone 4)",
+    "too_big_video": "Video larger than 10 GB (Photo Mover can split it into pieces)",
     "too_big_photo": "Photo larger than 200 MB or 200 megapixels",
     "too_small": "Smaller than 256 x 256 pixels",
     "unsupported_type": "File type Google Photos does not accept",
@@ -115,6 +116,7 @@ FLAGS = {
     "date_fix_skipped": "Date could not be written into a copy; uploaded as is",
     "fixed_via_derivatives": "Too big: uploaded as split/re-encoded pieces",
     "create_unconfirmed": "Google may have created this item during a crash; re-checked",
+    "matched_existing": "Google matched it to a copy already in the library",
 }
 
 # --------------------------------------------------------------------------- schema
@@ -177,6 +179,7 @@ CREATE TABLE IF NOT EXISTS files (
     UNIQUE (source_id, relpath)
 );
 CREATE INDEX IF NOT EXISTS ix_files_status ON files(source_id, status);
+CREATE INDEX IF NOT EXISTS ix_files_status_all ON files(status, is_excluded, missing);
 CREATE INDEX IF NOT EXISTS ix_files_size ON files(size);
 CREATE INDEX IF NOT EXISTS ix_files_hash ON files(hash);
 CREATE INDEX IF NOT EXISTS ix_files_dir ON files(source_id, dir_relpath);
@@ -316,6 +319,10 @@ class Database:
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=FULL")
+        # On macOS a plain fsync leaves data in the drive's cache; a power cut could then lose
+        # "saved" progress. F_FULLFSYNC (these pragmas; no effect elsewhere) really writes it.
+        c.execute("PRAGMA fullfsync=ON")
+        c.execute("PRAGMA checkpoint_fullfsync=ON")
         c.execute("PRAGMA foreign_keys=ON")
         c.execute("PRAGMA busy_timeout=60000")
         with self._conns_lock:
@@ -513,7 +520,25 @@ def list_backups(dest_dir: Path | None = None) -> list[Path]:
     d = dest_dir or config.backups_dir()
     if not d.exists():
         return []
-    return sorted(d.glob("ledger-*.sqlite3"), key=lambda p: p.stat().st_mtime)
+    files = [*d.glob("ledger-*.sqlite3"), *d.glob("ledger-*.sqlite3.gz")]
+    return sorted(files, key=lambda p: p.stat().st_mtime)
+
+
+def _compress(p: Path) -> None:
+    """gzip an older backup (about 5x smaller; 24 plain copies of a big ledger would take GBs)."""
+    gz = Path(str(p) + ".gz")
+    tmp = Path(str(gz) + ".tmp")
+    try:
+        st = p.stat()
+        with p.open("rb") as src, gzip.open(tmp, "wb", compresslevel=1) as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+        os.utime(tmp, (st.st_atime, st.st_mtime))
+        tmp.replace(gz)
+        p.unlink()
+    except OSError:
+        log.warning("Could not compress backup %s", p.name, exc_info=True)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def prune_backups(dest_dir: Path, keep: int) -> None:
@@ -521,6 +546,18 @@ def prune_backups(dest_dir: Path, keep: int) -> None:
     for p in files[: max(0, len(files) - keep)]:
         with contextlib.suppress(OSError):
             p.unlink()
+    # The newest stays a plain copy for a quick restore; older ones are compressed.
+    for p in list_backups(dest_dir)[:-1]:
+        if p.suffix == ".sqlite3":
+            _compress(p)
+
+
+def _restore_copy(b: Path, dest: Path) -> None:
+    if b.suffix == ".gz":
+        with gzip.open(b, "rb") as src, dest.open("wb") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+    else:
+        shutil.copy2(b, dest)
 
 
 _CORRUPTION_MARKERS = ("file is not a database", "malformed", "corrupt", "file is encrypted")
@@ -565,13 +602,16 @@ def open_or_recover(path: Path | None = None) -> tuple[Database, str | None]:
             f.replace(Path(str(p) + suffix + f".corrupt-{stamp}"))
     for b in reversed(list_backups()):
         try:
-            chk = sqlite3.connect(b)
+            _restore_copy(b, p)
+            chk = sqlite3.connect(p)
             ok = chk.execute("PRAGMA quick_check").fetchone()[0] == "ok"
             chk.close()
-        except sqlite3.DatabaseError:
+        except (sqlite3.DatabaseError, OSError, EOFError):
             ok = False
+        if not ok:
+            with contextlib.suppress(OSError):
+                p.unlink()
         if ok:
-            shutil.copy2(b, p)
             db = Database(p)
             msg = f"The progress ledger was damaged ({problem}). Restored from backup {b.name}."
             db.event("ledger_restored", msg, level="warning")

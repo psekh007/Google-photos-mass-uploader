@@ -31,7 +31,7 @@ def test_parse_client_config_variants():
         authm.parse_client_config(json.dumps({"web": FAKE_CLIENT["installed"]}))
     with pytest.raises(authm.AuthError, match="not valid JSON"):
         authm.parse_client_config("{nope")
-    with pytest.raises(authm.AuthError, match="client_secret"):
+    with pytest.raises(authm.AuthError, match="no secret"):
         authm.parse_client_config(json.dumps({"installed": {"client_id": "x.apps.googleusercontent.com"}}))
     with pytest.raises(authm.AuthError, match="doesn't look like"):
         authm.parse_client_config(json.dumps({"installed": {"client_id": "abc", "client_secret": "s"}}))
@@ -264,8 +264,8 @@ def test_classify_other_shapes():
 
 
 def test_mime_and_names():
-    assert mime_for("A.HEIC") == "image/heic" and mime_for("x.cr2") == "image/x-raw"
-    assert mime_for("x.unknown") == "application/octet-stream"
+    assert mime_for("A.HEIC") == "image/heic" and mime_for("x.cr2") == "image/x-canon-cr2"
+    assert mime_for("x.unknown") is None
     long = "a" * 300 + ".jpg"
     assert len(safe_filename(long)) == 255 and safe_filename(long).endswith(".jpg")
 

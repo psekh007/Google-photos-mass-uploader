@@ -60,10 +60,15 @@ def parse_client_config(text: str) -> dict[str, Any]:
         raise AuthError("bad_client", f"Unexpected file contents. {CLIENT_HELP}")
     if "web" in data and "installed" not in data:
         raise AuthError("bad_client", "This is a 'Web application' client. Photo Mover needs a "
-                        "'Desktop app' client: create one in Google Cloud > Credentials (SETUP.md step 4).")
+                        "'Desktop app' client: create one in Google Cloud > Google Auth Platform > Clients (SETUP.md step 4).")
     inst = data.get("installed")
     if not isinstance(inst, dict):
         raise AuthError("bad_client", f"No 'installed' section found. {CLIENT_HELP}")
+    if inst.get("client_id") and not inst.get("client_secret"):
+        raise AuthError("bad_client", "The client file has no secret in it. Google shows a client's secret only "
+                        "once, when it is created, so a file downloaded later can lack it. In Google Cloud > "
+                        "Google Auth Platform > Clients, create a NEW 'Desktop app' client and click Download JSON straight away "
+                        "(SETUP.md step 4).")
     for k in ("client_id", "client_secret"):
         if not inst.get(k) or not isinstance(inst.get(k), str):
             raise AuthError("bad_client", f"The client file is missing '{k}'. {CLIENT_HELP}")

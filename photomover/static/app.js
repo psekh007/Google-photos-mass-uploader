@@ -43,6 +43,7 @@ function toast(msg, ms = 5000) {
   while (box.children.length > 4) box.firstChild.remove();
   setTimeout(() => t.remove(), ms);
 }
+const STALE_TAB = "Photo Mover was restarted, so this tab no longer works. Close it and use the newest Photo Mover tab (or the link in the Terminal window).";
 async function api(path, opts = {}) {
   const init = { method: opts.method || "GET", headers: {}, credentials: "same-origin" };
   if (opts.body !== undefined) { init.method = opts.method || "POST"; init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
@@ -52,6 +53,7 @@ async function api(path, opts = {}) {
   catch (e) { throw new Error("Can't reach Photo Mover. Is its Terminal window still open?"); }
   let data = null;
   try { data = await r.json(); } catch (e) { /* non-JSON */ }
+  if (r.status === 403) { setConn(false, true); throw new Error(STALE_TAB); }
   if (!r.ok) {
     const msg = (data && (data.detail || data.error)) || ("HTTP " + r.status);
     throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
@@ -64,6 +66,13 @@ async function guarded(btn, fn) {
   finally { if (btn) btn.disabled = false; }
 }
 function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+// Parts of the page are rebuilt every second. Replacing a button under the mouse loses a slow
+// click, so only swap the new content in when it actually looks different.
+function fresh(el) { return document.createElement(el.tagName); }
+function swapKids(el, tmp) {
+  if (tmp.innerHTML === el.innerHTML) return;
+  clear(el); while (tmp.firstChild) el.append(tmp.firstChild);
+}
 
 // ------------------------------------------------------------------ navigation
 document.querySelectorAll("#nav button").forEach((b) => b.addEventListener("click", () => show(b.dataset.screen)));
@@ -90,15 +99,22 @@ function connect() {
     if (d.stream_error) { console.warn(d.stream_error); return; }
     setConn(true); render(d);
   };
-  es.onerror = () => { setConn(false); };
+  es.onerror = () => {
+    setConn(false);
+    // A 403 means the app restarted with a new key: this tab can't recover by itself.
+    fetch("/api/state", { credentials: "same-origin" }).then((r) => { if (r.status === 403) { es.close(); setConn(false, true); } }).catch(() => {});
+  };
 }
 async function poll() {
   try { render(await api("/api/state")); setConn(true); } catch (e) { setConn(false); }
   setTimeout(poll, 2000);
 }
-function setConn(ok) {
+let staleTab = false;
+function setConn(ok, stale) {
+  if (stale && !staleTab) { staleTab = true; toast(STALE_TAB, 60000); }
+  if (staleTab) ok = false;
   $("f-conn").className = ok ? "on" : "warn";
-  $("f-conn").textContent = ok ? "Connected" : "Lost connection – is the Terminal window open?";
+  $("f-conn").textContent = ok ? "Connected" : (staleTab ? "Photo Mover was restarted – use the new tab" : "Lost connection – is the Terminal window open?");
 }
 
 const PILL_CLASS = { "Scanning": "busy", "Analyzing": "busy", "Checking duplicates": "busy", "Finishing scan": "busy",
@@ -106,7 +122,8 @@ const PILL_CLASS = { "Scanning": "busy", "Analyzing": "busy", "Checking duplicat
   "Not scanned": "", "Add folders": "", "Uploading": "busy", "Preparing upload": "busy", "Pausing": "warn",
   "Paused": "warn", "Daily limit": "warn", "Waiting for network": "warn", "Sign in again": "bad",
   "Needs attention": "bad", "Waiting for disk space": "warn", "Stopping": "warn", "Verifying": "busy",
-  "Dry run": "busy", "Done": "ok", "Upload finished": "ok" };
+  "Dry run": "busy", "Done": "ok", "Upload finished": "ok", "Google having problems": "warn",
+  "Google storage full": "bad" };
 
 function render(d) {
   STATE = d;
@@ -116,7 +133,7 @@ function render(d) {
   $("f-version").textContent = "v" + d.version;
 
   // banners
-  const banners = $("banners"); clear(banners);
+  const bannersEl = $("banners"), banners = fresh(bannersEl);
   if (d.recovery_message) banners.append(h("div", { class: "banner" }, d.recovery_message));
   for (const src of d.sources) {
     if (!src.connected) banners.append(h("div", { class: "banner info" },
@@ -134,8 +151,8 @@ function render(d) {
     banners.append(h("div", { class: "banner bad" }, `You're signed in as ${d.account.email}, which is not a @${d.account.expected_domain} account. Sign out and sign in with the right account (Google account screen).`));
   if (d.account && d.account.error && !d.account.signed_in && d.account.client)
     banners.append(h("div", { class: "banner bad" }, "Google sign-in: " + d.account.error));
-  if (d.upload && d.upload.running && ["daily_limit", "waiting_network", "signed_out", "blocked", "waiting_space", "waiting_drive", "error"].includes(d.upload.phase))
-    banners.append(h("div", { class: "banner" + (["signed_out", "blocked", "error"].includes(d.upload.phase) ? " bad" : "") }, d.upload.message || d.status,
+  if (d.upload && d.upload.running && ["daily_limit", "waiting_network", "signed_out", "blocked", "waiting_space", "waiting_drive", "error", "waiting_google", "storage_full"].includes(d.upload.phase))
+    banners.append(h("div", { class: "banner" + (["signed_out", "blocked", "error", "storage_full"].includes(d.upload.phase) ? " bad" : "") }, d.upload.message || d.status,
       d.upload.phase === "signed_out" ? h("div", {}, h("button", { class: "b small", onclick: () => show("setup") }, "Sign in again")) : null));
   if (d.pmset_pending && !(d.upload && d.upload.running))
     banners.append(h("div", { class: "banner" }, "The Mac's disk-sleep setting is still changed from the last upload. ",
@@ -143,6 +160,7 @@ function render(d) {
   if (!d.tools.exiftool)
     banners.append(h("div", { class: "banner info" }, "Tip: install exiftool for full RAW/video support — ",
       h("span", { class: "mono" }, "brew install exiftool"), " (see Help & diagnostics)."));
+  swapKids(bannersEl, banners);
 
   // source line
   const conn = d.sources.filter((x) => x.connected);
@@ -193,18 +211,20 @@ function render(d) {
   $("t-wont").textContent = hn(s.wont_upload.count); $("t-wont-b").textContent = hb(s.wont_upload.bytes);
 
   // reason chips
-  const chips = $("reason-chips"); clear(chips);
+  const chipsEl = $("reason-chips"), chips = fresh(chipsEl);
   for (const r of s.by_reason) chips.append(h("span", { class: "chip " + (r.status === "needs_fix" ? "amber" : "red") },
     `${r.label}: ${hn(r.count)}`));
+  swapKids(chipsEl, chips);
   $("wont-count").textContent = s.wont_upload.count ? `(${hn(s.wont_upload.count)} files, ${hb(s.wont_upload.bytes)})` : "";
 
   // flags
-  const fl = $("flags-list"); clear(fl);
+  const flEl = $("flags-list"), fl = fresh(flEl);
   const fk = Object.entries(s.flags);
   if (!fk.length) fl.append(h("div", { class: "row muted" }, "No notes."));
   for (const [k, v] of fk) fl.append(h("div", { class: "row" }, h("div", { class: "grow" }, v.label),
     h("div", { class: "right" }, hn(v.count)),
     h("button", { class: "b small", onclick: () => { $("cat").value = "flag:" + k; show("report"); } }, "View")));
+  swapKids(flEl, fl);
 
   // footer
   $("f-awake").className = job.running && d.platform === "darwin" ? "on" : "off";
@@ -293,7 +313,10 @@ $("btn-add-path").onclick = (e) => guarded(e.target, async () => {
 function renderSources() { renderSourcesList(); }
 function renderSourcesList() {
   if (!STATE) return;
-  const el = $("source-list"); clear(el);
+  const target = $("source-list"), el = fresh(target);
+  try { buildSourcesList(el); } finally { swapKids(target, el); }
+}
+function buildSourcesList(el) {
   if (!STATE.sources.length) { el.append(h("div", { class: "row muted" }, "No folders yet.")); return; }
   for (const s of STATE.sources) {
     const status = !s.connected ? h("span", { class: "chip amber" }, "Drive not connected")
@@ -385,11 +408,14 @@ let page = 0; const PAGE = 100;
 $("cat").onchange = () => loadFiles(true);
 $("prev").onclick = () => { if (page > 0) { page--; loadFiles(false); } };
 $("next").onclick = () => { page++; loadFiles(false); };
+let filesSeq = 0;
 async function loadFiles(reset) {
   if (reset) page = 0;
   renderReportTotals();
+  const seq = ++filesSeq;
   try {
     const d = await api(`/api/files?category=${encodeURIComponent($("cat").value)}&limit=${PAGE}&offset=${page * PAGE}`);
+    if (seq !== filesSeq) return; // a newer request (another category or page) is on its way
     const tb = document.querySelector("#file-table tbody"); clear(tb);
     if (!d.files.length) tb.append(h("tr", {}, h("td", { colspan: 4, class: "muted" }, "No files in this category.")));
     for (const f of d.files) {
@@ -564,15 +590,16 @@ function renderUploadControls(d) {
   const vb = $("verify-banner"), v = d.verify;
   vb.classList.toggle("hidden", running || !v || v.state === "empty");
   if (!running && v && v.state !== "empty") {
-    clear(vb);
     vb.className = "banner " + (v.state === "green" ? "good" : v.state === "red" ? "bad" : "info");
-    vb.append(h("b", {}, v.state === "green" ? "✓ " : v.state === "red" ? "✕ " : "• "), v.message);
+    const vbEl = vb, vbNew = fresh(vb);
+    vbNew.append(h("b", {}, v.state === "green" ? "✓ " : v.state === "red" ? "✕ " : "• "), v.message);
     if (v.failed) {
       const reasons = Object.entries(v.failed_by_reason || {}).map(([k, n]) => `${(d.reasons[k] && d.reasons[k].label) || k}: ${hn(n)}`).join(" · ");
-      vb.append(h("div", { class: "small" }, reasons),
+      vbNew.append(h("div", { class: "small" }, reasons),
         h("div", { class: "btns" }, h("button", { class: "b", onclick: (e) => guarded(e.target, retryFailed) }, "Retry these"),
           h("button", { class: "b", onclick: () => { $("cat").value = "status:failed"; show("report"); } }, "See the list")));
     }
+    swapKids(vbEl, vbNew);
   }
 }
 async function startUpload() {

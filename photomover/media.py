@@ -473,25 +473,31 @@ class MetadataReader:
         if self.exiftool:
             self.exiftool.close()
 
-    def read_many(self, items: list[tuple[str, str, str]]) -> list[Meta]:
+    def read_many(self, items: list[tuple[str, str, str]], _depth: int = 0) -> list[Meta]:
         """items: (abs_path, ext, media_kind). Returns Meta per item, same order."""
         results: list[Meta | None] = [None] * len(items)
-        if self.exiftool and self.exiftool_failures < 8:
+        # exiftool reads one path per line, so a name with a line break can't be sent to it: those
+        # go straight to the fallback readers instead of spoiling the whole batch.
+        ok_idx = [i for i, (p, _, _) in enumerate(items) if "\n" not in p and "\r" not in p]
+        if self.exiftool and self.exiftool_failures < 8 and ok_idx:
+            batch = [items[i] for i in ok_idx]
             try:
-                recs = self.exiftool.read([p for p, _, _ in items])
+                recs = self.exiftool.read([p for p, _, _ in batch])
                 self.exiftool_failures = 0
-                for i, rec in enumerate(recs):
+                for i, rec in zip(ok_idx, recs, strict=True):
                     meta = meta_from_exiftool_record(rec)
                     if meta.has_dims or meta.capture_date or meta.duration:
                         results[i] = meta
             except ExifToolError as e:
-                self.exiftool_failures += 1
+                if _depth == 0:  # one bad file costs one failure, not one per halving step
+                    self.exiftool_failures += 1
                 log.warning("exiftool batch failed (%s); falling back per file", e)
-                if len(items) > 1:  # isolate a poison file by retrying halves
-                    mid = len(items) // 2
-                    left = self.read_many(items[:mid])
-                    right = self.read_many(items[mid:])
-                    return left + right
+                if len(batch) > 1:  # isolate a poison file by retrying halves
+                    mid = len(batch) // 2
+                    for part_idx in (ok_idx[:mid], ok_idx[mid:]):
+                        metas = self.read_many([items[i] for i in part_idx], _depth + 1)
+                        for i, m in zip(part_idx, metas, strict=True):
+                            results[i] = m
         for i, (path, ext, kind) in enumerate(items):
             if results[i] is None:
                 results[i] = self.read_one_fallback(path, ext, kind)

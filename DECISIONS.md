@@ -134,3 +134,77 @@ A separate review of the code found these; all are fixed and have tests:
 - Big videos are uploaded in 256 MB pieces, and the app counts each piece as one request. If Google doesn't count
   them, the app stops each day slightly early. Settings → *chunk size* is not exposed in the UI; `chunk_mb` can be
   raised if needed.
+
+
+## Fixed after the second review (four reviewers: Google fidelity, fresh Mac, chaos, scale & messy data)
+
+This time the fake Google was made to behave like the real one in awkward ways, and the app was run against
+400,000-file ledgers, a 120,000-file drive and a drive of deliberately broken file names.
+
+**Google behaviour the fake now copies (and the app handles):**
+- **Outages:** if Google fails for many files at once (5 errors on 2+ files in 10 minutes), the app pauses
+  ("Google having problems", 1 → 15 min) instead of using up every file's tries. Album-adds do the same.
+- **Google storage full** (whole request or per item): pauses with "Google storage full", no file is marked failed.
+- **Missing permission** (a box not ticked at sign-in): "Sign in again and tick every box".
+- **Identical photos:** Google gives both the same item; Verify asked for that id twice, which Google refuses.
+  Fixed. Items Google matched to a copy already in the library (that this app may not read back) count as verified,
+  with the note "Google matched an existing copy".
+- **Album deleted** in Google Photos (Google answers 400, 403 or 404): the app asks Google whether the album
+  still exists before making a new one, so it is recreated exactly once.
+- **One bad item in a batch of 50:** Google may reject the whole batch. The batch is split in halves with the same
+  upload tokens (no re-upload) until the bad item is alone; only it fails.
+- 429 without a Retry-After header: waits at least 30 s, doubling. Error details from Google are kept in messages.
+- Unknown file types are no longer sent with a made-up MIME type.
+
+**Mac / everyday use:**
+- **Closing the Terminal window** (or `kill`, or shutting down) now does the same clean shutdown as Quit: uploads
+  stop safely, the disk-sleep setting is put back, the exit backup is made.
+- Launcher: ignores Python settings from the person's own shell, explains macOS folder-permission blocks (app in
+  Downloads/Desktop), and the folder picker comes to the front.
+- SETUP.md: download the client JSON *right away* (Google shows the secret only once since 2025); admin-console
+  "API controls" row; screen names match the app. README: exiftool `.pkg` instead of Homebrew for most people.
+
+**Scanning messy drives:**
+- A folder deleted or moved during a scan no longer aborts the scan with "drive may be failing".
+- Folders that can't be opened are remembered: the final check can't go green while any exist.
+- **Apple Photos / iPhoto / Aperture libraries** on the drive: only their `originals`/`Masters` are uploaded (the
+  previews and edited renders inside would have uploaded every photo 2–3 times). Lightroom preview caches are skipped.
+- Names ending in a space (`IMG_1.jpg `) are recognized; names with a line break no longer switch exiftool off;
+  hidden photo files (name starting with a dot) are listed in the Timeline instead of silently skipped.
+
+**Big ledgers (400,000 files):**
+- The live status did ~1.3 s of database work every 3 s. Now one calculation is shared, cached ~10 s, computed by one
+  caller at a time, with a new index.
+- Older backups are compressed (about 5× smaller); the newest stays a plain copy for quick recovery. Restore reads both.
+- Saving 200 excluded folders: from ~19 s to one pass.
+- "Nothing left to upload" no longer appears while big videos still wait to be split.
+- UI: buttons in lists that refresh every second no longer swallow slow clicks; a tab left open across a restart
+  says so; report categories can't show the previous category's results.
+
+**Crash and fault testing (570 randomized runs, hundreds of forced crashes):** no ledger corruption, no file marked
+uploaded that Google lacked, no change to the source drive. Fixed from what it found:
+- **Power cut on a Mac:** a plain `fsync` there can leave "saved" data in the drive's cache. The ledger and journal now
+  use full sync (`F_FULLFSYNC`).
+- **Ledger missing its last few saves** (not damaged): every upload start now catches up from the upload journal,
+  so files Google already has are not uploaded again.
+- A backup is now made at the start of every upload and after every scan (before, the first hour had none).
+- A drive that blinks while a date-fixed copy is made no longer gives up the date: it waits and tries again.
+- "Done" and the date-fixed note are saved together; a crash can't separate them any more.
+- exiftool/ffmpeg write to a temporary name and rename, so a tool left running by a crash can't collide with the
+  next run. Copies in a previously used work folder are cleaned up too.
+- A drive unplugged at one exact moment burned a try ("internal error"); now it waits for the drive.
+- A file edited while it was half-uploaded now uploads after one rescan (it needed two).
+- Stop/Quit no longer waits 30 s per upload thread in turn; one shared time limit.
+
+**Decision needed (asked, not changed): a lost reply when adding to Google Photos.** If the connection drops after
+Google created a batch of up to 50 items but before its answer arrives, the app can't know they exist and uploads
+them again: up to 50 duplicates, rarely (it needs a dropped connection at that exact moment). The fix is to look in
+that one album at Google for the missing items before re-uploading. That reads back from Google Photos, which the
+spec rules out ("Never re-list Google Photos"), so it is left for the owner to decide. Until then the app errs on the
+side of duplicates rather than missing photos, and marks these files "create_unconfirmed" in the report.
+
+**Known, not changed:**
+- Files that are corrupt but have a photo/video extension are still tried (Google may accept some); if Google
+  rejects them they end as "failed – Google Photos rejected the file" and keep the final check red. That is the
+  honest answer; the report lists them.
+- Changing *minimum photo size* on a 400k ledger takes ~15 s (a spinner, no harm).

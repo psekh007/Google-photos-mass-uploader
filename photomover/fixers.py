@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -151,7 +152,12 @@ def remove_work_file(path: str | None, settings: dict[str, Any]) -> None:
         return
     try:
         p = Path(path)
-        if _in_work(p, work_dir(settings)) and not p.is_symlink():
+        # Also a copy made in a work folder used before the setting was changed.
+        homes = [work_dir(settings), config.work_dir_default()]
+        old = p.parent.parent
+        if old.name == WORK_SUBDIR:
+            homes.append(old)
+        if any(_in_work(p, h) for h in homes) and not p.is_symlink():
             p.unlink(missing_ok=True)
         else:
             log.error("Refusing to delete %s: not a Photo Mover file in the work folder", path)
@@ -164,11 +170,26 @@ def clean_orphans(db: Database, settings: dict[str, Any]) -> int:
 
     Only looks at files directly inside <work>/datefix and <work>/video whose names Photo Mover
     made ('<id>_...'). Never recurses, never follows links, never touches anything else."""
-    wd = work_dir(settings)
+    current = work_dir(settings)
+    # Remember every work folder used, so changing the setting doesn't strand old copies there.
+    used = [str(x) for x in (db.get_kv("work_dirs_used") or []) if isinstance(x, str)]
+    if str(current) not in used:
+        used.append(str(current))
+        db.set_kv("work_dirs_used", used[-20:])
     keep = {os.path.realpath(r[0]) for r in db.query(
         "SELECT upload_path FROM files WHERE upload_path IS NOT NULL AND status IN ('uploading','queued')")}
     keep |= {os.path.realpath(r[0]) for r in db.query(
         "SELECT work_path FROM parts WHERE work_path IS NOT NULL AND status IN ('pending','uploading')")}
+    n = 0
+    for wd_s in used:
+        wd = Path(wd_s)
+        if wd != current and not (wd == config.work_dir_default() or wd.name == WORK_SUBDIR):
+            continue
+        n += _clean_dir(wd, keep)
+    return n
+
+
+def _clean_dir(wd: Path, keep: set[str]) -> int:
     n = 0
     for kind in WORK_KINDS:
         d = wd / kind
@@ -215,6 +236,12 @@ def exif_datetime(capture_date: str, precision: str | None) -> str:
     return d.strftime("%Y:%m:%d %H:%M:%S")
 
 
+def _tmp_name(dest_dir: Path, fid: Any, name: str) -> Path:
+    """'<id>_tmp<random>_<name>': keeps the extension (the tools need it) and the '<id>_' prefix
+    (so a leftover is cleaned up like any other work file)."""
+    return dest_dir / f"{int(fid)}_tmp{secrets.token_hex(4)}_{name}"
+
+
 def make_date_copy(row: Any, src: str, settings: dict[str, Any], cancel: threading.Event | None = None) -> str:
     """Copy src into the work folder with the inferred date written in. Returns the copy's path."""
     exe = media.exiftool_path()
@@ -238,10 +265,15 @@ def make_date_copy(row: Any, src: str, settings: dict[str, Any], cancel: threadi
             tags = [f"-AllDates={when}"]
             if ext in (".png", ".webp", ".avif", ".heic", ".heif"):
                 tags.append(f"-XMP:DateCreated={when}")
-        cmd = [exe, "-q", "-q", "-m", "-P", *tags, "-o", str(dest), src]
-        _run(cmd, timeout=max(120, size // (20 * 1024 * 1024)), cancel=cancel)
-        if not dest.exists() or dest.stat().st_size == 0:
-            raise FixError("exiftool did not produce the copy")
+        tmp = _tmp_name(dest_dir, row["id"], name)
+        cmd = [exe, "-q", "-q", "-m", "-P", *tags, "-o", str(tmp), src]
+        try:
+            _run(cmd, timeout=max(120, size // (20 * 1024 * 1024)), cancel=cancel)
+            if not tmp.exists() or tmp.stat().st_size == 0:
+                raise FixError("exiftool did not produce the copy")
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
         return str(dest)
     except BaseException:
         dest.unlink(missing_ok=True)
@@ -344,6 +376,9 @@ def make_part(frow: Any, part: Any, src: str, settings: dict[str, Any],
     size = int(frow["size"])
     needed = size if part["kind"] == "reencode" else int(size / part["part_count"] * 1.15)
     reserve_space(settings, needed)
+    # Written under a unique name, then renamed: a tool still running from a crashed earlier
+    # run can't collide with this one or leave a half-written piece under the real name.
+    tmp = _tmp_name(dest_dir, frow["id"], dest.name.split("_", 1)[1])
     try:
         ctime = _creation_time(frow, part["start_s"] or 0.0)
         meta = ["-map_metadata", "0"] + (["-metadata", f"creation_time={ctime}"] if ctime else [])
@@ -355,18 +390,22 @@ def make_part(frow: Any, part: Any, src: str, settings: dict[str, Any],
             if part["duration_s"]:
                 cmd += ["-t", f"{part['duration_s']:.3f}"]
             cmd += ["-map", "0:v?", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero", *meta,
-                    str(dest)]
+                    str(tmp)]
         else:
             enc, extra = hevc_encoder()
             q = int(settings.get("reencode_quality", 60))
             vq = ["-q:v", str(q)] if enc == "hevc_videotoolbox" else ["-crf", str(max(18, min(40, 51 - q // 2)))]
             cmd = [exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", src,
                    "-map", "0:v:0", "-map", "0:a?", "-c:v", enc, *vq, *extra, "-c:a", "aac", "-b:a", "192k",
-                   *meta, "-movflags", "+faststart", str(dest)]
+                   *meta, "-movflags", "+faststart", str(tmp)]
         timeout = max(600, size // (5 * 1024 * 1024)) if part["kind"] == "split" else 24 * 3600
-        _run(cmd, timeout=timeout, cancel=cancel)
-        if not dest.exists() or dest.stat().st_size == 0:
-            raise FixError("ffmpeg produced no output")
+        try:
+            _run(cmd, timeout=timeout, cancel=cancel)
+            if not tmp.exists() or tmp.stat().st_size == 0:
+                raise FixError("ffmpeg produced no output")
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
         out_size = dest.stat().st_size
         if out_size > config.MAX_VIDEO_BYTES:
             raise FixError(f"the {'piece' if part['kind'] == 'split' else 're-encoded video'} is still over "

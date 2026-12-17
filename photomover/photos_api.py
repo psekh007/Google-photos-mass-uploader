@@ -69,10 +69,19 @@ def _error_message(resp: httpx.Response) -> tuple[str, str]:
         for d in err.get("details", []) or []:
             if isinstance(d, dict) and d.get("reason"):
                 reasons += " " + str(d["reason"])
+            md = d.get("metadata") if isinstance(d, dict) else None
+            if isinstance(md, dict):
+                reasons += " " + " ".join(str(v) for v in md.values())
         return f"{status} {reasons}".strip(), msg[:500]
     if isinstance(err, str):  # OAuth style {"error": "invalid_grant", "error_description": ...}
         return err, str(j.get("error_description") or err)[:300]
     return "", str(j)[:300]
+
+
+def is_storage_message(msg: str | None) -> bool:
+    """Google's account storage is full (as opposed to a request quota)."""
+    low = (msg or "").lower()
+    return "storage" in low and any(k in low for k in ("quota", "full", "exceeded", "limit", "space"))
 
 
 def classify_response(resp: httpx.Response) -> ApiError:
@@ -83,13 +92,19 @@ def classify_response(resp: httpx.Response) -> ApiError:
     retry_after = float(ra) if ra and ra.replace(".", "", 1).isdigit() else None
     if code == 401:
         return ApiError("auth", msg or "Not signed in", code)
-    if code == 429 or "resource_exhausted" in low or "ratelimitexceeded" in low or "quota" in low:
+    # Google storage full: never a rate limit. Needs the user to free space or buy storage.
+    if is_storage_message(low):
+        return ApiError("storage", msg or "Google storage is full", code)
+    if "insufficient authentication scopes" in low or "access_token_scope_insufficient" in low:
+        return ApiError("auth_scope", msg or "Missing permission", code)
+    if code == 429 or "resource_exhausted" in low or "ratelimitexceeded" in low or (
+            "quota" in low and code in (403, 429)):
         daily = any(k in low for k in ("per day", "perday", "daily", "per-day"))
         return ApiError("quota" if daily else "rate", msg or "Too many requests", code, retry_after)
     if code == 403:
         if any(k in low for k in ("accessnotconfigured", "service_disabled", "has not been used",
                                   "is disabled", "api has not been")):
-            return ApiError("not_enabled", msg, code)
+            return ApiError("not_enabled", f"{msg} ({status})" if status else msg, code)
         return ApiError("permission", msg or "Permission denied", code)
     if code == 404:
         return ApiError("not_found", msg or "Not found", code)
@@ -167,13 +182,22 @@ MIME = {
 }
 
 
-def mime_for(name: str) -> str:
+RAW_MIME = {
+    ".cr2": "image/x-canon-cr2", ".cr3": "image/x-canon-cr3", ".crw": "image/x-canon-crw",
+    ".nef": "image/x-nikon-nef", ".nrw": "image/x-nikon-nrw", ".arw": "image/x-sony-arw",
+    ".srf": "image/x-sony-srf", ".sr2": "image/x-sony-sr2", ".orf": "image/x-olympus-orf",
+    ".rw2": "image/x-panasonic-rw2", ".raf": "image/x-fuji-raf", ".pef": "image/x-pentax-pef",
+    ".srw": "image/x-samsung-srw", ".rwl": "image/x-leica-rwl", ".3fr": "image/x-hasselblad-3fr",
+    ".erf": "image/x-epson-erf", ".kdc": "image/x-kodak-kdc", ".dcr": "image/x-kodak-dcr",
+    ".mrw": "image/x-minolta-mrw", ".mos": "image/x-leaf-mos", ".x3f": "image/x-sigma-x3f",
+}
+
+
+def mime_for(name: str) -> str | None:
+    """The real MIME type, or None when there isn't a standard one (then the header is left out
+    and Google detects the type from the bytes, as other uploaders such as rclone do)."""
     ext = os.path.splitext(name)[1].lower()
-    if ext in MIME:
-        return MIME[ext]
-    if ext in config.RAW_EXTS:
-        return "image/x-raw"
-    return "application/octet-stream"
+    return MIME.get(ext) or RAW_MIME.get(ext)
 
 
 def header_filename(name: str) -> str:
@@ -344,10 +368,11 @@ class PhotosClient:
         headers = {
             "Content-Type": "application/octet-stream",
             "Content-Length": str(size),
-            "X-Goog-Upload-Content-Type": mime_for(upload_name),
             "X-Goog-Upload-Protocol": "raw",
             "X-Goog-Upload-File-Name": header_filename(upload_name),
         }
+        if mime_for(upload_name):
+            headers["X-Goog-Upload-Content-Type"] = str(mime_for(upload_name))
 
         def body() -> Any:
             if transfer is not None:
@@ -368,11 +393,12 @@ class PhotosClient:
         headers = {
             "Content-Length": "0",
             "X-Goog-Upload-Command": "start",
-            "X-Goog-Upload-Content-Type": mime_for(upload_name),
             "X-Goog-Upload-File-Name": header_filename(upload_name),
             "X-Goog-Upload-Protocol": "resumable",
             "X-Goog-Upload-Raw-Size": str(size),
         }
+        if mime_for(upload_name):
+            headers["X-Goog-Upload-Content-Type"] = str(mime_for(upload_name))
         resp = self._request("POST", self.ep["photos"] + "/uploads", headers=headers,
                              reserve=config.QUOTA_RESERVE + self.extra_reserve)
         if resp.status_code >= 400:
@@ -463,12 +489,16 @@ class PhotosClient:
             return []
         if len(ids) > config.BATCH_GET_MAX_ITEMS:
             raise ValueError("batchGet takes at most 50 ids")
+        # Google refuses the whole request if an id is repeated (two files with identical bytes
+        # get the same media item): ask once, answer for every copy.
+        uniq = list(dict.fromkeys(ids))
         data = self._json("GET", self.ep["photos"] + "/mediaItems:batchGet",
-                          params=[("mediaItemIds", i) for i in ids])
+                          params=[("mediaItemIds", i) for i in uniq])
         results = data.get("mediaItemResults", []) or []
+        by_id = {mid: (results[i] if i < len(results) else {}) for i, mid in enumerate(uniq)}
         out: list[GetResult] = []
-        for i, mid in enumerate(ids):
-            r = results[i] if i < len(results) else {}
+        for mid in ids:
+            r = by_id.get(mid) or {}
             mi = r.get("mediaItem") if isinstance(r, dict) else None
             if mi and mi.get("id"):
                 meta = mi.get("mediaMetadata") or {}
@@ -482,9 +512,13 @@ class PhotosClient:
                 st = (r.get("status") or {}) if isinstance(r, dict) else {}
                 code = st.get("code")
                 msg = str(st.get("message") or "")
-                # 5 = NOT_FOUND, 3 = INVALID_ARGUMENT (e.g. unknown id) -> not found.
-                if code in (5, 3) or "not found" in msg.lower():
+                # 5 = NOT_FOUND. 3 = INVALID_ARGUMENT "Invalid media item ID": Google gives this
+                # for ids this app can't see, e.g. when Google matched our upload to a copy that
+                # was already in the library (identical bytes) and returned that item's id.
+                if code == 5 or "not found" in msg.lower():
                     out.append(GetResult(mid, False, False, "NOT_FOUND", msg))
+                elif code in (3, 7):
+                    out.append(GetResult(mid, False, False, "NOT_VISIBLE", msg))
                 else:
                     out.append(GetResult(mid, False, False, "ERROR", msg or "no result"))
         return out
@@ -496,6 +530,16 @@ class PhotosClient:
         if not aid:
             raise ApiError("server", "Google did not return an album id")
         return str(aid)
+
+    def album_exists(self, album_id: str) -> bool | None:
+        """True/False if Google answers clearly, None if we can't tell (network etc.)."""
+        try:
+            self._json("GET", self.ep["photos"] + "/albums/" + album_id)
+            return True
+        except ApiError as e:
+            if e.kind in ("not_found", "client", "permission"):
+                return False
+            return None
 
     def probe(self) -> dict[str, Any]:
         """Cheap permission check (1 request): lists at most one app-created album.

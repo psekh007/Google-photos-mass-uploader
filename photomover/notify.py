@@ -20,7 +20,8 @@ from .db import Database
 log = logging.getLogger("photomover.notify")
 
 # Events worth a notification (spec 6.10) and whether they may go to the phone.
-KINDS = {"finished", "stalled", "drive", "quota", "errors", "network", "auth", "blocked", "verify", "test"}
+KINDS = {"finished", "stalled", "drive", "quota", "errors", "network", "auth", "blocked", "verify", "test",
+         "google", "storage"}
 GENERIC = {
     "finished": "Upload finished.",
     "stalled": "Uploads stalled; reconnecting automatically.",
@@ -31,6 +32,8 @@ GENERIC = {
     "auth": "Google sign-in expired. Open Photo Mover and sign in again.",
     "blocked": "Google refused uploads. Open Photo Mover for details.",
     "verify": "Verification finished.",
+    "google": "Google Photos is having problems; retrying automatically.",
+    "storage": "Google storage is full. Free up space, then press Resume in Photo Mover.",
     "test": "Test notification from Photo Mover.",
 }
 _COUNTS = re.compile(r"\b(\d[\d,]*\s+(files?|failed|uploaded|GB|MB|TB|missing|confirmed))\b")

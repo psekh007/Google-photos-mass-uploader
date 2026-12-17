@@ -190,6 +190,12 @@ LIVE_PHOTO_STILL_EXTS = frozenset({".heic", ".heif", ".jpg", ".jpeg"})
 LIVE_PHOTO_VIDEO_EXTS = frozenset({".mov", ".mp4"})
 
 # Hidden/system entries never recorded.
+# Photo library packages: inside, only these folders hold the originals; the rest are previews,
+# thumbnails and edited renders that would upload every photo two or three times.
+LIBRARY_SUFFIXES = (".photoslibrary", ".photolibrary", ".migratedphotolibrary", ".aplibrary")
+LIBRARY_ORIGINALS = frozenset({"originals", "Masters"})
+# Lightroom preview caches: never originals.
+SKIP_DIR_SUFFIXES = (".lrdata",)
 SKIP_NAMES = frozenset(
     {
         ".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd", ".TemporaryItems",

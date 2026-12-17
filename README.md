@@ -24,8 +24,11 @@ your photo drive can't be written to by accident.
 
 ## Run it on a Mac (first time)
 
-1. Copy the whole `photo-mover` folder somewhere in your home folder, e.g. `~/photo-mover`.
-   (Avoid `Downloads` or `Desktop`: macOS asks extra permission questions there.)
+1. Copy the whole `photo-mover` folder into your home folder, so it is `~/photo-mover`
+   (in Finder: **Go → Home**, or ⇧⌘H, then drag the folder there). Avoid `Downloads`, `Desktop` and
+   `Documents`: macOS asks extra permission questions there. If the folder came from GitHub's
+   "Download ZIP" it is called something like `Google-photos-mass-uploader-main`: rename it to
+   `photo-mover`.
 2. Plug in the external drive.
 3. In Finder, **double-click `Photo Mover.command`**.
    - If macOS says it *"cannot be opened"* / *"Apple could not verify…"* (this happens with files
@@ -34,7 +37,7 @@ your photo drive can't be written to by accident.
        scroll down to the message about "Photo Mover.command" and click **Open Anyway**. Then
        double-click again and confirm.
      - **macOS 14 or older:** right-click (or Control-click) the file → **Open** → **Open**.
-     - You only do this once.
+     - You do this once for each `.command` file (so once more for `Check Setup.command`).
    - **The fallback that always works:** open **Terminal** (Applications → Utilities), type `bash `
      (with a space), drag the `Photo Mover.command` file into the Terminal window, and press Return.
      Use this too if double-clicking opens a text editor or says *"you do not have appropriate access
@@ -79,8 +82,12 @@ Before the 2 TB upload, try it with one small folder:
 Photo Mover works without these, but they give full RAW/video support, write dates into copies, and are
 needed to split videos over 10 GB:
 
-1. Install Homebrew from <https://brew.sh> (copy the one-line command into Terminal).
-2. Run: `brew install exiftool ffmpeg`
+* **exiftool** (recommended for everyone): download the macOS package from <https://exiftool.org>
+  (the `.pkg` file) and double-click it to install. No Terminal needed.
+* **ffmpeg** (only needed if you have videos over 10 GB): the easiest way is Homebrew. Install it from
+  <https://brew.sh> (copy the one-line command into Terminal; it needs your Mac password and can take
+  20-30 minutes the first time), then run `brew install ffmpeg`. Homebrew can also install exiftool:
+  `brew install exiftool ffmpeg`.
 
 ---
 

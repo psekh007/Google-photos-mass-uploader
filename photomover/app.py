@@ -54,6 +54,8 @@ class AppState:
     _tools_cache: dict[str, Any] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _sources_refresh: threading.Lock = field(default_factory=threading.Lock)
+    _summary_refresh: threading.Lock = field(default_factory=threading.Lock)
+    _extra_refresh: threading.Lock = field(default_factory=threading.Lock)
     stopping: threading.Event = field(default_factory=threading.Event)
     auth: Any = None
     notifier: Any = None
@@ -102,29 +104,55 @@ class AppState:
             self._auth_cache = (time.time(), a)
         return a
 
+    # These walk the whole ledger (about a second at 400,000 files), so they are cached and
+    # computed by one caller at a time; others get the last answer meanwhile.
     def extra(self) -> dict[str, Any]:
         """Upload progress + verify summary (cached like the summary)."""
-        ttl = 3.0 if (self.uploading or self.jobs.running) else 20.0
+        ttl = 10.0 if (self.uploading or self.jobs.running) else 20.0
         with self._lock:
             c = self._extra_cache
             if c and time.time() - c[0] < ttl:
                 return c[1]
-        e = {"progress": progress_numbers(self.db), "verify": verify.final_summary(self.db),
-             "quota": QuotaCounter(self.db).snapshot()}
-        with self._lock:
-            self._extra_cache = (time.time(), e)
-        return e
+        got = self._extra_refresh.acquire(blocking=c is None, timeout=120 if c is None else -1)
+        if not got and c is not None:
+            return c[1]
+        try:
+            with self._lock:
+                c2 = self._extra_cache
+            if c2 and c2 is not c and time.time() - c2[0] < ttl:
+                return c2[1]
+            e = {"progress": progress_numbers(self.db, self.summary(max_age=ttl)),
+                 "verify": verify.final_summary(self.db), "quota": QuotaCounter(self.db).snapshot()}
+            with self._lock:
+                self._extra_cache = (time.time(), e)
+            return e
+        finally:
+            if got:
+                self._extra_refresh.release()
 
-    def summary(self) -> dict[str, Any]:
-        ttl = 4.0 if self.jobs.running else 30.0
+    def summary(self, max_age: float | None = None) -> dict[str, Any]:
+        ttl = 6.0 if self.jobs.running else (10.0 if self.uploading else 30.0)
+        if max_age is not None:
+            ttl = min(ttl, max_age)
         with self._lock:
             c = self._summary_cache
             if c and time.time() - c[0] < ttl:
                 return c[1]
-        s = reports.summary(self.db)
-        with self._lock:
-            self._summary_cache = (time.time(), s)
-        return s
+        got = self._summary_refresh.acquire(blocking=c is None, timeout=120 if c is None else -1)
+        if not got and c is not None:
+            return c[1]
+        try:
+            with self._lock:
+                c2 = self._summary_cache
+            if c2 and c2 is not c and time.time() - c2[0] < ttl:
+                return c2[1]
+            s = reports.summary(self.db)
+            with self._lock:
+                self._summary_cache = (time.time(), s)
+            return s
+        finally:
+            if got:
+                self._summary_refresh.release()
 
     def sources(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -156,7 +184,8 @@ UPLOAD_PILL = {"preparing": "Preparing upload", "uploading": "Uploading", "pausi
                "paused": "Paused", "waiting_drive": "Waiting for drive", "daily_limit": "Daily limit",
                "waiting_network": "Waiting for network", "signed_out": "Sign in again", "blocked": "Needs attention",
                "waiting_space": "Waiting for disk space", "retrying": "Uploading", "stopping": "Stopping",
-               "error": "Needs attention"}
+               "error": "Needs attention", "waiting_google": "Google having problems",
+               "storage_full": "Google storage full"}
 
 
 def status_pill(st: AppState, summary: dict[str, Any], sources: list[dict[str, Any]]) -> str:
@@ -714,6 +743,9 @@ def startup_state(db_path: Path | None = None) -> AppState:
         st.unclean_previous_exit = True
         db.event("unclean_exit", "Photo Mover did not shut down cleanly last time (crash, force quit or "
                  "power loss). Your progress is safe: the ledger is crash-proof.", level="warning")
+        if db.get_kv("pmset_previous"):
+            db.event("pmset", "The 'keep the drive awake' setting is still on from last time; it is put back "
+                     "automatically when you quit Photo Mover normally.", level="warning")
     flag.write_text(str(os.getpid()))
     return st
 

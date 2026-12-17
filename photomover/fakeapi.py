@@ -9,7 +9,14 @@ endpoint consumes one fault from the queue (None = behave normally). Endpoints:
 "upload" (raw uploads + resumable start), "chunk" (resumable upload commands), "query",
 "batchCreate", "batchGet", "albums", "token".
 Fault values: "429", "429day", "500", "503", "401", "hang", "drop" (close the socket before
-replying), "drop_mid" (close after reading half the body), "lost_reply" (do the work, then drop).
+replying), "drop_mid" (close after reading half the body), "lost_reply" (do the work, then drop),
+"429bare" (a 429 with no Retry-After header), "403scope" (a permission was not granted).
+
+Account-wide conditions (attributes): `outage_until` (every Photos call fails with `outage_code`
+until that time.time()), `storage_full` ("upload": uploads refused with a 403; "item": batchCreate
+items fail with a storage status), `dedupe` (same bytes uploaded again return the existing item,
+as Google does), `preexisting` (sha256 of files already in the library from another app: Google
+returns their id but this app may not read them) and `delete_album(id, code)`.
 """
 
 from __future__ import annotations
@@ -87,6 +94,13 @@ class FakeGoogle:
         self.reject_names: set[str] = set()  # batchCreate per-item failure for these file names
         self.drive_disabled = False
         self.photos_disabled = False
+        self.outage_until = 0.0
+        self.outage_code = 503
+        self.storage_full: str | None = None
+        self.dedupe = False
+        self.preexisting: set[str] = set()
+        self.hidden_items: dict[str, Item] = {}  # in the library but not created by this app
+        self.deleted_albums: dict[str, int] = {}
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
 
@@ -143,6 +157,12 @@ class FakeGoogle:
     def expire_access_tokens(self) -> None:
         with self.lock:
             self.access_tokens.clear()
+
+    def delete_album(self, album_id: str, code: int = 400) -> None:
+        """Simulate the user deleting an album in Google Photos; later calls get `code`."""
+        with self.lock:
+            self.albums.pop(album_id, None)
+            self.deleted_albums[album_id] = code
 
     def items_by_name(self) -> dict[str, list[Item]]:
         out: dict[str, list[Item]] = defaultdict(list)
@@ -215,6 +235,14 @@ class _Handler(BaseHTTPRequestHandler):
         """Return True if the fault fully handled the request."""
         if fault is None or fault == "lost_reply":
             return False
+        if fault == "403scope":
+            self._read_body()
+            self._error(403, "PERMISSION_DENIED", "Request had insufficient authentication scopes.")
+            return True
+        if fault == "429bare":
+            self._read_body()
+            self._error(429, "RESOURCE_EXHAUSTED", "Too many requests")
+            return True
         if fault in ("429", "429day"):
             self._read_body()
             msg = ("Quota exceeded for quota metric 'All requests' and limit 'All requests per day'"
@@ -260,6 +288,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._read_body()
             self._error(429, "RESOURCE_EXHAUSTED",
                         "Quota exceeded for quota metric 'All requests' and limit 'All requests per day'")
+            return False
+        if time.time() < self.fake.outage_until:
+            self._read_body()
+            code = self.fake.outage_code
+            self._error(code, {500: "INTERNAL", 502: "BAD_GATEWAY", 503: "UNAVAILABLE",
+                               504: "DEADLINE_EXCEEDED"}.get(code, "UNKNOWN"), "The service is currently unavailable.")
             return False
         if self.fake.photos_disabled:
             self._read_body()
@@ -308,6 +342,20 @@ class _Handler(BaseHTTPRequestHandler):
                 albums = [{"id": k, "title": v["title"], "mediaItemsCount": str(v["count"])}
                           for k, v in list(f.albums.items())[: int(q.get("pageSize", ["20"])[0])]]
             self._send(200, {"albums": albums} if albums else {})
+        elif u.path.startswith("/v1/albums/"):
+            if not self._authorized() or not self._photos_counted():
+                return
+            if self._apply_fault(f.next_fault("albums")):
+                return
+            aid = urllib.parse.unquote(u.path.rsplit("/", 1)[1])
+            with f.lock:
+                a = f.albums.get(aid)
+                code = f.deleted_albums.get(aid, 400)
+            if a is None:
+                self._album_error(code)
+            else:
+                self._send(200, {"id": aid, "title": a["title"], "mediaItemsCount": str(a["count"]),
+                                 "isWriteable": True})
         elif u.path == "/v1/mediaItems:batchGet":
             if not self._authorized() or not self._photos_counted():
                 return
@@ -315,12 +363,18 @@ class _Handler(BaseHTTPRequestHandler):
             if self._apply_fault(fault):
                 return
             ids = q.get("mediaItemIds", [])
+            if len(ids) > 50:
+                self._error(400, "INVALID_ARGUMENT", "Request must contain at most 50 media item IDs.")
+                return
+            if len(set(ids)) != len(ids):
+                self._error(400, "INVALID_ARGUMENT", "Request contains duplicate media item IDs.")
+                return
             results = []
             with f.lock:
                 for i in ids:
                     it = f.items.get(i)
                     if it is None:
-                        results.append({"status": {"code": 5, "message": "Requested entity was not found."}})
+                        results.append({"status": {"code": 3, "message": "Invalid media item ID."}})
                         continue
                     meta: dict[str, Any] = {"creationTime": "2020-01-01T00:00:00Z"}
                     if it.filename.lower().endswith((".mov", ".mp4", ".m4v", ".avi", ".mkv", ".mts")):
@@ -414,10 +468,27 @@ class _Handler(BaseHTTPRequestHandler):
             out["id_token"] = _jwt({"email": f.email, "email_verified": True, "sub": "1234"})
         self._send(200, out)
 
+    def _album_error(self, code: int) -> None:
+        if code == 403:
+            self._error(403, "PERMISSION_DENIED", "No permission to add media items to this album.")
+        elif code == 404:
+            self._error(404, "NOT_FOUND", "Requested entity was not found.")
+        else:
+            self._error(400, "INVALID_ARGUMENT", "Invalid album id")
+
+    def _storage_refused(self) -> bool:
+        if self.fake.storage_full == "upload":
+            self._read_body()
+            self._error(403, "RESOURCE_EXHAUSTED", "The user's Drive storage quota has been exceeded.")
+            return True
+        return False
+
     def _raw_upload(self) -> None:
         f = self.fake
         fault = f.next_fault("upload")
         if self._apply_fault(fault):
+            return
+        if self._storage_refused():
             return
         data = self._read_body()
         if data is None:
@@ -437,6 +508,8 @@ class _Handler(BaseHTTPRequestHandler):
         f = self.fake
         fault = f.next_fault("upload")
         if self._apply_fault(fault):
+            return
+        if self._storage_refused():
             return
         self._read_body()
         sid = secrets.token_hex(8)
@@ -514,7 +587,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         with f.lock:
             if album_id and album_id not in f.albums:
-                self._error(400, "INVALID_ARGUMENT", "Invalid album id")
+                self._album_error(f.deleted_albums.get(album_id, 400))
                 return
             results = []
             for it in items:
@@ -533,7 +606,27 @@ class _Handler(BaseHTTPRequestHandler):
                 if album_id and f.albums[album_id]["count"] >= 20000:
                     results.append({"uploadToken": tok, "status": {"code": 3, "message": "Album is full"}})
                     continue
+                if f.storage_full == "item":
+                    results.append({"uploadToken": tok, "status": {
+                        "code": 8, "message": "Failed: The user's storage quota has been exceeded."}})
+                    continue
                 up.used = True
+                if up.sha256 in f.preexisting:
+                    # Already in the library from another app: Google returns that item, which this
+                    # app is not allowed to read back.
+                    mid = "media-pre-" + up.sha256[:12]
+                    f.hidden_items[mid] = Item(mid, name, up.sha256, up.size, None, time.time())
+                    results.append({"uploadToken": tok, "status": {"message": "Success"},
+                                    "mediaItem": {"id": mid, "filename": name}})
+                    continue
+                if f.dedupe:
+                    same = next((x for x in f.items.values() if x.sha256 == up.sha256), None)
+                    if same is not None:
+                        if album_id and same.album_id != album_id:
+                            f.albums[album_id]["count"] += 1
+                        results.append({"uploadToken": tok, "status": {"message": "Success"},
+                                        "mediaItem": {"id": same.id, "filename": same.filename}})
+                        continue
                 mid = "media-" + secrets.token_hex(8)
                 f.items[mid] = Item(mid, name, up.sha256, up.size, album_id, time.time(), up.data)
                 if album_id:

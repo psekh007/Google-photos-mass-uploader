@@ -50,10 +50,14 @@ uploaded**. Photo Mover can't see the rest of your library and has **no permissi
 
 1. Open **https://console.cloud.google.com/auth/clients** → **Create client**.
 2. **Application type:** **Desktop app**. **Name:** `Photo Mover Mac`. Click **Create**.
-3. Click **Download JSON** (on the confirmation box, or the download icon next to the client).
+3. Click **Download JSON** on the confirmation box **straight away**. Google shows the client
+   secret only at this moment; a file downloaded later may not contain it. If you missed it, delete
+   the client and create a new one. (Google also deletes OAuth clients that go unused for about
+   6 months, so if Photo Mover says the client is invalid after a long break, make a new one.)
    The file is named like `client_secret_1234-abc.apps.googleusercontent.com.json`.
 4. Give it to Photo Mover, using either method:
-   * **Easiest:** in Photo Mover open **Setup** → **Choose client file…** and pick the downloaded file, or
+   * **Easiest:** in Photo Mover open the **Google account** screen, choose the downloaded file in
+     step 1 (the button says *Choose File* or *Browse*), then click **Use this file**, or
    * put it at `~/PhotoMover/client_secret.json` (rename it to exactly that).
 
 Keep this file private: it identifies your app. (Your actual Google sign-in is never stored in a
@@ -80,11 +84,11 @@ To go faster you can ask Google for more:
 1. Open **https://console.cloud.google.com/apis/api/photoslibrary.googleapis.com/quotas**
 2. Select **Requests per day**, click **Edit quota** (or "Request increase") and explain:
    *"One-time migration of our nonprofit's photo archive (about N files) into our own Workspace account."*
-3. If Google approves, set the new number in Photo Mover → **Settings → Daily Google request limit**.
+3. If Google approves, set the new number in Photo Mover → **Settings → Speed → Google requests per day**.
 
 ## 7. Sign in from Photo Mover
 
-1. Open Photo Mover → **Setup** → **Sign in with Google**. A browser tab opens.
+1. Open Photo Mover → **Google account** → **Sign in with Google**. A browser tab opens.
 2. Choose your `@studentrelief.ca` account and click **Allow**. If you see checkboxes, **tick all of them**.
 3. Back in Photo Mover, check the email shown, tick **"Yes, upload to this account"** and click **Confirm**.
    No upload can start until you've done this.
@@ -101,6 +105,8 @@ To go faster you can ask Google for more:
 | "Photos Library API has not been used in project … or it is disabled" | Step 2. |
 | "Google sign-in expired or was revoked" after about a week | The consent screen isn't **Internal** (step 3). Fix it, then sign in again. |
 | macOS asks whether "python" may use the Keychain | Click **Always Allow** (it's Photo Mover storing your sign-in securely). |
+| "Access blocked" / "admin policy" / "This app is blocked" | The Workspace admin console blocks apps it doesn't trust. In **admin.google.com → Security → Access and data control → API controls**, tick **Trust internal, domain-owned apps** (or mark this app as trusted), then sign in again. |
+| "The client file has no secret in it" | Google shows a client's secret only when it is created. Create a new Desktop app client (step 4) and click **Download JSON** right away. |
 | "Daily Google limit reached" | Normal for big libraries. Leave the Mac on: it resumes by itself after the reset. |
 
 To revoke Photo Mover's access at any time: **https://myaccount.google.com/permissions** → Photo Mover → **Remove access**.

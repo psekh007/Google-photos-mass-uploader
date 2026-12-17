@@ -227,13 +227,16 @@ def set_exclusions(db: Database, source_id: int, relpaths: Iterable[str]) -> Non
         c.execute("DELETE FROM exclusions WHERE source_id=?", (source_id,))
         c.executemany("INSERT INTO exclusions(source_id, relpath) VALUES (?,?)",
                       [(source_id, r) for r in clean])
-        c.execute("UPDATE files SET is_excluded=0 WHERE source_id=?", (source_id,))
-        for r in clean:
-            c.execute(
-                "UPDATE files SET is_excluded=1 WHERE source_id=? AND "
-                "(relpath=? OR substr(relpath, 1, ?)=?)",
-                (source_id, r, len(r) + 1, r + "/"),
-            )
+        # One pass over the source's files (one full-table UPDATE per folder took ~20 s for 200
+        # folders on a big drive), changing only rows whose state differs.
+        excl = set(clean)
+        changes: list[tuple[int, int]] = []
+        for row in c.execute("SELECT id, relpath, is_excluded FROM files WHERE source_id=?", (source_id,)):
+            parts = row[1].split("/")
+            want = int(any("/".join(parts[:i]) in excl for i in range(1, len(parts) + 1)))
+            if want != row[2]:
+                changes.append((want, row[0]))
+        c.executemany("UPDATE files SET is_excluded=? WHERE id=?", changes)
     db.event("exclusions_changed", f"{len(clean)} folder(s) excluded", source_id=source_id)
 
 
@@ -276,6 +279,8 @@ def fast_scan(
     # FAT32 stores local time: after a daylight-saving change every mtime shifts by exactly 1 h.
     fat = bool(src and (src["fs_type"] or "").lower() in ("msdos", "fat32", "fat16", "vfat"))
     failed_dirs: list[str] = []
+    unlisted: list[str] = []  # folders whose contents are unknown (shown until a scan reads them)
+    hidden_media: list[str] = []  # photo/video names starting with "." (hidden in Finder): not uploaded
     stats = {"files": 0, "new": 0, "changed": 0, "unchanged": 0, "dir_errors": 0, "missing": 0,
              "bytes": 0, "bad_names": 0, "changed_after_upload": 0}
     with db.write() as c:
@@ -310,7 +315,8 @@ def fast_scan(
                 "UPDATE files SET size=?, mtime=?, seen_scan=?, missing=0, is_excluded=?, status=?, reason=?, "
                 "flags='', hash=NULL, hash_algo=NULL, partial_hash=NULL, width=NULL, height=NULL, "
                 "duration=NULL, capture_date=NULL, date_source=NULL, date_precision=NULL, "
-                "duplicate_of=NULL, analyzed_at=?, last_error=NULL WHERE id=?",
+                "duplicate_of=NULL, analyzed_at=?, last_error=NULL, session_url=NULL, upload_token=NULL, "
+                "upload_token_at=NULL, upload_path=NULL, bytes_sent=0, create_attempted_at=NULL WHERE id=?",
                 pending_reset,
             )
             c.executemany(
@@ -354,14 +360,29 @@ def fast_scan(
         existing = {
             r["relpath"]: r
             for r in db.query(
-                "SELECT id, relpath, size, mtime, status, reason FROM files WHERE source_id=? AND dir_relpath=?",
+                "SELECT id, relpath, size, mtime, status, reason, create_attempted_at, "
+                "EXISTS(SELECT 1 FROM parts p WHERE p.file_id=files.id) AS has_parts "
+                "FROM files WHERE source_id=? AND dir_relpath=?",
                 (source_id, rel_dir),
             )
         }
         subdirs: list[tuple[str, str]] = []
+        dir_name = rel_dir.rsplit("/", 1)[-1] if rel_dir else root.name
+        in_library = dir_name.lower().endswith(config.LIBRARY_SUFFIXES)
+        if in_library:
+            db.event("photo_library", f"{rel_dir or '/'} is a photo library: only its original photos are "
+                     "uploaded (not its previews and edited copies). File names inside it are codes, "
+                     "not the original names.", source_id=source_id)
         for e in entries:
             name = e.name
             if _skip_name(name):
+                if name.startswith(".") and not name.startswith("._") and name not in config.SKIP_NAMES and \
+                        preflight.media_kind(preflight.ext_of(name)) != preflight.OTHER:
+                    hidden_media.append(f"{rel_dir}/{name}" if rel_dir else name)
+                continue
+            if in_library and name not in config.LIBRARY_ORIGINALS:
+                continue
+            if name.lower().endswith(config.SKIP_DIR_SUFFIXES):
                 continue
             name_txt, valid = _safe_text(name)
             rel = f"{rel_dir}/{name_txt}" if rel_dir else name_txt
@@ -374,6 +395,7 @@ def fast_scan(
                         subdirs.append((e.path, rel))
                     else:
                         stats["bad_names"] += 1
+                        unlisted.append(rel)
                         progress.error(f"Skipped folder with an unreadable name: {rel}")
                     continue
                 if not e.is_file(follow_symlinks=False):
@@ -414,7 +436,10 @@ def fast_scan(
                   and not (row["status"] == "skipped" and row["reason"] == "unreadable")):
                 stats["unchanged"] += 1
                 pending_upd.append((scan_id, is_ex, row["id"]))
-            elif row["status"] in dbm.UPLOAD_STATES:
+            elif row["status"] in dbm.UPLOAD_STATES and not (
+                    # Changed while its bytes were still on the way: nothing is at Google yet,
+                    # so it simply starts again with the new content.
+                    row["status"] == "uploading" and not row["create_attempted_at"] and not row["has_parts"]):
                 stats["changed_after_upload"] += 1
                 pending_flag.append((scan_id, is_ex, row["id"]))
             else:
@@ -443,6 +468,13 @@ def fast_scan(
         )
         stats["missing"] = cur.rowcount
         c.execute("UPDATE sources SET last_scan_completed_at=? WHERE id=?", (now_iso(), source_id))
+    # Folders that couldn't be read have no rows, so without this they'd vanish from every count
+    # and the final check could go green with a folder never looked at.
+    db.set_kv(f"unlisted_folders:{source_id}", (failed_dirs + unlisted)[:500] or None)
+    if hidden_media:
+        db.event("hidden_files", f"{len(hidden_media):,} hidden photo/video file(s) (name starts with a dot, "
+                 f"e.g. {hidden_media[0]}) were not uploaded. Rename them without the dot and scan again "
+                 "if they are real photos.", level="warning", source_id=source_id)
     if stats["changed_after_upload"]:
         db.event("changed_after_upload",
                  f"{stats['changed_after_upload']} already-uploaded file(s) changed on the drive; "
@@ -484,6 +516,18 @@ class ReadErrorGuard:
                 f"{self.streak} read errors in a row (last: {relpath}: {e.strerror or e}). The drive may "
                 "have disconnected or be failing. Check the cable, reconnect it and scan again."
             ) from e
+
+
+def _vanished(e: OSError, root: Path) -> bool:
+    """The file was deleted or moved since the listing (the drive itself is still there).
+    Not a read error: the next scan simply won't find it."""
+    return isinstance(e, (FileNotFoundError, NotADirectoryError)) and root.exists()
+
+
+def _mark_vanished(db: Database, fid: int, relpath: str) -> None:
+    log.info("File vanished during the scan (deleted or moved): %s", relpath)
+    with db.write() as c:
+        c.execute("UPDATE files SET missing=1 WHERE id=?", (fid,))
 
 
 def _root_name(db: Database, source_id: int) -> str:
@@ -536,6 +580,9 @@ def analyze(
                     readable.append(r)
                     guard.ok()
                 except OSError as e:
+                    if _vanished(e, root):
+                        _mark_vanished(db, r["id"], r["relpath"])
+                        continue
                     if mac.is_tcc_denial(e):
                         tcc_denials += 1
                         if tcc_denials >= 5 and stats["analyzed"] == 0:
@@ -639,6 +686,9 @@ def hash_pass(
     guards = {sid: ReadErrorGuard(r) for sid, r in roots.items()}
 
     def read_error(fid: int, relpath: str, e: OSError, root: Path, sid: int) -> None:
+        if _vanished(e, root):
+            _mark_vanished(db, fid, relpath)
+            return
         guards[sid].failed(relpath, e)
         stats["errors"] += 1
         msg = f"{type(e).__name__}: {e.strerror or e}"
@@ -893,6 +943,7 @@ def run_pipeline(
                 summary["journal"] = journal.replay(db)
                 if not summary["not_connected"] and not summary["errors"]:
                     db.set_kv("journal_replay_pending", None)  # every drive has been rescanned
+        db.backup("scan", only_if_changed=True)  # a scan's work is worth keeping before the first hour
     finally:
         awake.stop()
         progress.set(phase="idle", current="")

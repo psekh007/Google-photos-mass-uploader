@@ -7,6 +7,7 @@ list of what's missing and a "Retry these" action.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from typing import Any
@@ -70,8 +71,13 @@ def verify(db: Database, client: Any, cancel: threading.Event | None = None,
                     stopped = f"Google didn't answer ({e2}); run Verify again later"
                     break
             else:
-                stopped = f"Google refused the check: {e}"
-                break
+                # One bad id must not block every later check: split the batch until the bad
+                # id is on its own, and record just that one as unclear.
+                try:
+                    results = _split_get(client, [m for _, _, m in batch], e)
+                except Exception as e2:
+                    stopped = f"Google refused the check: {e2}"
+                    break
         _apply(db, batch, results, counts)
     _complete_parents(db)
     with db.write() as c:
@@ -83,6 +89,23 @@ def verify(db: Database, client: Any, cancel: threading.Event | None = None,
            f"{counts['missing']:,} missing" + (f" ({stopped})" if stopped else ""))
     db.event("verify", msg, level="info" if not counts["missing"] and not stopped else "warning")
     return {"counts": counts, "stopped": stopped, "summary": s, "message": msg}
+
+
+def _split_get(client: Any, ids: list[str], err: Exception) -> list[Any]:
+    from .photos_api import ApiError, GetResult
+
+    if len(ids) == 1:
+        return [GetResult(ids[0], False, False, "ERROR", f"Google refused to check this item: {err}")]
+    half = len(ids) // 2
+    out = []
+    for part in (ids[:half], ids[half:]):
+        try:
+            out.extend(client.batch_get(part))
+        except ApiError as e:
+            if e.retryable or e.kind in ("quota", "auth", "rate"):
+                raise
+            out.extend(_split_get(client, part, e))
+    return out
 
 
 def _apply(db: Database, batch: list[tuple[str, int, str]], results: list[Any], counts: dict[str, int]) -> None:
@@ -107,6 +130,20 @@ def _apply(db: Database, batch: list[tuple[str, int, str]], results: list[Any], 
             elif r.found and r.state == "FAILED":
                 counts["failed_processing"] += 1
                 _mark_bad(db, c, kind, rid, "processing_failed", "Google could not process this video")
+            elif not r.found and r.state == "NOT_VISIBLE":
+                # Google accepted the upload but matched it to a copy that was already in the
+                # library (same bytes), which this app isn't allowed to read. It IS in Google Photos.
+                counts["verified"] += 1
+                counts["matched_existing"] = counts.get("matched_existing", 0) + 1
+                note = "Already in your Google Photos library (Google matched an existing copy)"
+                if kind == "file":
+                    flags = c.execute("SELECT flags FROM files WHERE id=?", (rid,)).fetchone()[0] or ""
+                    if "matched_existing" not in flags.split(","):
+                        flags = ",".join(x for x in (flags, "matched_existing") if x)
+                    db.set_status(rid, "verified", verified_at=now, verify_note=note, flags=flags)
+                else:
+                    c.execute("UPDATE parts SET status='verified', verified_at=?, verify_note=? WHERE id=?",
+                              (now, note, rid))
             elif not r.found and r.state == "NOT_FOUND":
                 counts["missing"] += 1
                 _mark_bad(db, c, kind, rid, "not_found_on_verify",
@@ -153,7 +190,12 @@ def final_summary(db: Database) -> dict[str, Any]:
     by_reason = {r["reason"] or "upload_failed": r["n"] for r in db.query(
         "SELECT reason, COUNT(*) n FROM files WHERE status='failed' GROUP BY reason")}
     total = pending["n"] + failed["n"] + done_unverified["n"] + verified["n"]
-    if total == 0:
+    unlisted = unlisted_folders(db)
+    if unlisted and total and pending["n"] == 0 and failed["n"] == 0:
+        state = "red"
+        msg = (f"{len(unlisted):,} folder(s) on the drive could not be opened, so their photos were never "
+               f"looked at (first: {unlisted[0]}). Fix access to them and scan again.")
+    elif total == 0:
         state, msg = "empty", "Nothing has been uploaded yet."
     elif pending["n"] == 0 and failed["n"] == 0 and done_unverified["n"] == 0:
         state, msg = "green", f"All {verified['n']:,} files are safely in Google Photos and verified."
@@ -169,10 +211,24 @@ def final_summary(db: Database) -> dict[str, Any]:
             parts.append(f"{failed['n']:,} failed")
         if pending["n"]:
             parts.append(f"{pending['n']:,} not uploaded yet ({reports.human_bytes(pending['b'])})")
+        if unlisted:
+            parts.append(f"{len(unlisted):,} folder(s) could not be opened")
         msg = "Not finished: " + ", ".join(parts) + "."
     return {"state": state, "message": msg, "verified": verified["n"], "done_unverified": done_unverified["n"],
             "failed": failed["n"], "pending": pending["n"], "pending_bytes": pending["b"],
-            "processing": processing, "failed_by_reason": by_reason, "total": total}
+            "processing": processing, "failed_by_reason": by_reason, "total": total,
+            "unlisted_folders": unlisted[:50]}
+
+
+def unlisted_folders(db: Database) -> list[str]:
+    """Folders the last scan of each (still added) source couldn't open."""
+    out: list[str] = []
+    for r in db.query("SELECT k.value, s.id FROM kv k JOIN sources s ON k.key = 'unlisted_folders:' || s.id"):
+        try:
+            out += [str(x) for x in json.loads(r["value"]) or []]
+        except (ValueError, TypeError):
+            continue
+    return out
 
 
 def retry_failed(db: Database) -> int:

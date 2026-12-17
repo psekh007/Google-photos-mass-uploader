@@ -27,7 +27,15 @@ from typing import Any
 from . import config, fixers, journal, mac, planner, reports, scanner
 from .auth import AuthError
 from .db import Database, now_iso
-from .photos_api import ApiError, Cancelled, PhotosClient, SourceReadError, Throttle, Transfer
+from .photos_api import (
+    ApiError,
+    Cancelled,
+    PhotosClient,
+    SourceReadError,
+    Throttle,
+    Transfer,
+    is_storage_message,
+)
 from .quota import QuotaCounter, QuotaExhausted
 
 log = logging.getLogger("photomover.uploader")
@@ -38,6 +46,12 @@ MAX_CREATE_TRIES = 5
 CREATE_MAX_WAIT_S = 4 * 3600
 CREATE_QUEUE_CAP = 3000  # stop starting uploads if this many items are waiting (Google not taking them)
 CREATE_FAIL_BLOCK = 6  # consecutive failed album-adds before pausing with "needs attention"
+# Circuit breaker: this many server/timeout errors within 10 minutes, on at least 2 different
+# files, with no successful upload in between, means Google is having problems - not the files.
+OUTAGE_ERRORS = 5
+OUTAGE_WAIT_MIN = 60.0  # first pause when Google looks down; doubles up to OUTAGE_WAIT_MAX
+OUTAGE_WAIT_MAX = 900.0
+REJECT_TRIES = 2  # re-uploads for an item Google rejects for a reason that isn't temporary
 
 
 # ---------------------------------------------------------------------------- units
@@ -124,6 +138,10 @@ class Uploader:
         self._not_before: dict[tuple[str, int], float] = {}
         self._skip: set[tuple[str, int]] = set()
         self._create_fail_streak = 0
+        self._create_rate_wait = 0.0
+        self._outage: list[tuple[float, Any]] = []
+        self._outage_wait = 0.0
+        self._datefix_retried: set[Any] = set()
         self._queue: deque[Unit] = deque()
         self._roots: dict[int, tuple[float, Any]] = {}
         self.phase = "idle"
@@ -235,6 +253,12 @@ class Uploader:
         if self.keep_awake:
             self.awake.start()
         self._set_phase("preparing", "Planning albums and checking where we left off")
+        # A snapshot before this run's changes (the first hour would otherwise have no backup).
+        self.db.backup("run-start", only_if_changed=True)
+        try:
+            journal.catch_up(self.db, self.journal_path)
+        except Exception:
+            log.exception("Upload journal catch-up failed")
         planner.plan_albums(self.db)
         self._recover()
         try:
@@ -246,10 +270,16 @@ class Uploader:
     def _finish_run(self, stop_reason: str) -> None:
         # Make sure nothing is left mid-air in memory: everything is already in the ledger.
         self._abort.set()
+        # One shared deadline (joining each worker for 30 s in turn could take many minutes).
+        deadline = time.monotonic() + 60
         for t in list(self._workers.values()):
-            t.join(timeout=30)
+            t.join(timeout=max(0.1, deadline - time.monotonic()))
         if self._create_thread is not None:
-            self._create_thread.join(timeout=60)
+            self._create_thread.join(timeout=max(5.0, deadline + 60 - time.monotonic()))
+        alive = [t.name for t in [*self._workers.values(), self._create_thread] if t is not None and t.is_alive()]
+        if alive:
+            # Each is waiting on Google with a timeout; its result is recorded when it returns.
+            log.warning("Still waiting on Google in %s; the run is recorded as ended", ", ".join(alive))
         if self.keep_awake:
             self.awake.stop()
         with self.db.write() as c:
@@ -338,14 +368,16 @@ class Uploader:
             self._announced = kind
             self._waiting = (kind, time.monotonic() + recheck_s)
         phase = {"quota": "daily_limit", "network": "waiting_network", "drive": "waiting_drive",
-                 "auth": "signed_out", "blocked": "blocked", "space": "waiting_space"}.get(kind, kind)
+                 "auth": "signed_out", "blocked": "blocked", "space": "waiting_space",
+                 "google": "waiting_google", "storage": "storage_full"}.get(kind, kind)
         self._set_phase(phase, message, resume_at)
         if first:
             lvl = "warning"
             self.db.event({"quota": "quota_hit", "network": "network_lost", "drive": "drive_disconnected",
-                           "auth": "signed_out", "blocked": "blocked", "space": "low_space"}.get(kind, kind),
+                           "auth": "signed_out", "blocked": "blocked", "space": "low_space",
+                           "google": "google_problems", "storage": "storage_full"}.get(kind, kind),
                           message, level=lvl)
-            if kind in ("quota", "drive", "network", "auth", "blocked"):
+            if kind in ("quota", "drive", "network", "auth", "blocked", "google", "storage"):
                 self.notify(kind, "Photo Mover", message)
 
     def _handle_waiting(self) -> bool:
@@ -379,7 +411,7 @@ class Uploader:
         elif kind == "drive":
             self._roots.clear()
             ok = True  # the scheduler re-checks the drives
-        elif kind in ("blocked", "space"):
+        elif kind in ("blocked", "space", "google", "storage"):
             ok = True  # retry once per interval
         if ok:
             with self._lock:
@@ -646,16 +678,39 @@ class Uploader:
             if u.kind == "part":
                 self._fail_attempt(u, f"could not make the video piece: {e}", reason="fix_failed")
                 return
-            # Date fix failed: upload the original, note it.
+            # The drive may have blinked while exiftool read it: that's not a reason to give up the
+            # date for good. Wait for the drive / try once more before uploading the original.
+            if self._drive_gone(u):
+                return
+            try:
+                with open(src, "rb") as fh:
+                    fh.read(1)
+            except OSError as e2:
+                log.info("Source not readable after a date-fix failure (%s); trying again later", e2)
+                self._defer(u, 30)
+                return
+            if u.key not in self._datefix_retried:
+                self._datefix_retried.add(u.key)
+                log.info("Date fix failed for %s (%s); trying once more", u.relpath, e)
+                self._defer(u, 20)
+                return
+            # Date fix failed twice with the drive fine: upload the original, note it.
             log.warning("Date fix failed for %s: %s", u.relpath, e)
             self.db.event("date_fix_failed", f"{u.relpath}: {e} - uploading the original", level="warning",
                           file_id=u.file_id)
+            flags = _add_flag(u.row["flags"], "date_fix_skipped")
             with self.db.write() as c:
-                c.execute("UPDATE files SET flags=?, upload_path=NULL WHERE id=?",
-                          (_add_flag(u.row["flags"], "date_fix_skipped"), u.id))
+                c.execute("UPDATE files SET flags=?, upload_path=NULL WHERE id=?", (flags, u.id))
+            u.row["flags"], u.row["upload_path"] = flags, None  # keep memory in step with the ledger
             path = src
         u.path = path
-        size = os.path.getsize(path)
+        try:
+            size = os.path.getsize(path)
+        except OSError as e:
+            if self._drive_gone(u):
+                return
+            self._fail_attempt(u, f"cannot read file info: {e.strerror or e}", reason="unreadable")
+            return
         u.size = size
         u.stage = "uploading"
         u.transfer = Transfer(last_progress=time.monotonic(), on_bytes=self._on_bytes)
@@ -699,6 +754,8 @@ class Uploader:
             self.stats["bytes"] += size
             self._create_q.append(u)
             self._announced = None
+            self._outage.clear()
+            self._outage_wait = 0.0
         self._last_progress = time.monotonic()
 
     # -- upload bytes
@@ -737,6 +794,7 @@ class Uploader:
             self._save_session(u, session, size)
         chunk = max(gran, self._chunk_bytes() // gran * gran)
         u.transfer.sent = offset
+        resyncs = 0
         while True:
             if self._chunk_pause.is_set() and offset < size:
                 raise _ChunkPause()
@@ -746,11 +804,19 @@ class Uploader:
                 token = self.client.resumable_chunk(session, path, offset, length, final, u.transfer,
                                                     self.throttle, self._abort)
             except ApiError as e:
-                if e.kind == "client" and "offset" in str(e).lower():
-                    # Out of sync: ask Google where it is and carry on from there.
-                    _st, offset, tok = self.client.resumable_query(session)
+                if e.kind == "client" and resyncs < 3:
+                    # Often just out of sync: ask Google where it is and carry on from there.
+                    resyncs += 1
+                    try:
+                        st, got, tok = self.client.resumable_query(session)
+                    except ApiError:
+                        raise e from None
                     if tok:
                         return tok
+                    if st != "active":
+                        raise
+                    offset = got
+                    u.transfer.sent = offset
                     continue
                 raise
             if final:
@@ -962,6 +1028,16 @@ class Uploader:
             self._requeue_soft(u)
             self._wait("auth", 30, "Google sign-in stopped working. Sign in again in Setup.")
             return
+        if e.kind == "storage":
+            self._requeue_soft(u)
+            self._wait("storage", 1800, "Google storage for this account is full. Free up space or add storage "
+                       "(Google Workspace admin), then press Resume. Checking again every 30 minutes.")
+            return
+        if e.kind == "auth_scope":
+            self._requeue_soft(u)
+            self._wait("blocked", 300, "Photo Mover is missing a Google permission. Open Google account > "
+                       "Sign in again and tick every box, then press Resume.")
+            return
         if e.kind in ("permission", "not_enabled"):
             self._requeue_soft(u)
             self._wait("blocked", 300, f"Google refused the upload ({e.args[0][:200]}). Check SETUP.md "
@@ -993,6 +1069,18 @@ class Uploader:
             else:
                 self._fail_attempt(u, str(e))
             return
+        if e.kind in ("server", "timeout", "network"):
+            now = time.monotonic()
+            with self._lock:
+                self._outage = [x for x in self._outage if now - x[0] < 600] + [(now, u.key)]
+                n, files = len(self._outage), len({k for _, k in self._outage})
+            if n >= OUTAGE_ERRORS and files >= 2:
+                # Many files failing at once: Google's problem. Don't count it against files.
+                self._requeue_soft(u)
+                self._outage_wait = min(OUTAGE_WAIT_MAX, max(OUTAGE_WAIT_MIN, self._outage_wait * 2))
+                self._wait("google", self._outage_wait, f"Google Photos is having problems ({str(e)[:150]}). "
+                           f"Nothing is lost; trying again in {int(self._outage_wait // 60)} min.")
+                return
         if e.retryable:
             self._fail_attempt(u, str(e), retry_after=e.retry_after)
             return
@@ -1122,9 +1210,17 @@ class Uploader:
         try:
             results = self.client.batch_create([(u.token or "", u.name) for u in batch], gid)
         except ApiError as e:
-            if e.kind in ("client", "not_found") and gid is not None and album_id is not None:
-                # Most likely the album was deleted or changed in Google Photos during the run:
-                # forget it; the next try creates it again (or adds the items without an album).
+            album_gone: bool | None = False
+            if e.kind in ("client", "not_found", "permission") and gid is not None and album_id is not None:
+                # Was the album deleted in Google Photos during the run? Ask Google rather than guess
+                # (a wrong guess would make a duplicate album).
+                exists = self.client.album_exists(gid)
+                if exists is None:
+                    self._put_back(batch)
+                    return self._create_failed(str(e))
+                album_gone = not exists
+            if album_gone:
+                # Forget it; the next try creates it again.
                 with self.db.write() as c:
                     c.execute("UPDATE albums SET google_album_id=NULL, last_error=? WHERE id=?",
                               (str(e)[:300], album_id))
@@ -1133,13 +1229,21 @@ class Uploader:
                 self._put_back(batch)
                 return self._create_failed(str(e))
             if e.kind in ("client", "not_found"):
-                # Google rejects the whole batch: count it against each item (in the ledger) and
-                # upload them again; an item that keeps failing ends as 'failed' with the reason.
-                for u in batch:
-                    self._requeue(u, f"Google could not add the item: {e}")
-                    self._fail_attempt(u, f"Google could not add the item: {e}", reason="rejected_by_google",
-                                       cap=MAX_CREATE_TRIES)
-                return self._create_failed(str(e))
+                # Google rejects the whole batch, usually because of one item. Try the halves with
+                # the same upload tokens (no re-upload) until the bad item is on its own.
+                if len(batch) > 1:
+                    for u in batch:  # the request was refused as a whole: nothing was created
+                        u.create_tries = max(0, u.create_tries - 1)
+                    half = len(batch) // 2
+                    if not self._create_batch(album_id, batch[:half]):
+                        self._put_back(batch[half:])
+                        return False
+                    return self._create_batch(album_id, batch[half:])
+                u = batch[0]
+                self._requeue(u, f"Google could not add the item: {e}")
+                self._fail_attempt(u, f"Google could not add the item: {e}", reason="rejected_by_google",
+                                   cap=REJECT_TRIES)
+                return True
             self._put_back(batch)
             self._create_error(e)
             return False
@@ -1149,22 +1253,35 @@ class Uploader:
             return False
         self._create_fail_streak = 0
         done_entries = []
+        storage_full = False
         for u, r in zip(batch, results, strict=True):
             if r.ok and r.media_item_id:
                 self._mark_done(u, r.media_item_id)
                 done_entries.append(self._journal_entry(u, r.media_item_id))
+            elif is_storage_message(r.message):
+                # The account is full: not the file's fault, so no attempt is counted.
+                storage_full = True
+                if u.key in retry_ids:
+                    self._flag(u, "create_unconfirmed")
+                self._requeue(u, f"Google storage is full: {r.message}")
             else:
                 msg = f"Google could not add the item: {r.message or 'unknown reason'}"
+                temporary = r.code in (4, 8, 10, 13, 14) or r.code is None
                 if u.key in retry_ids:
                     # The previous call's reply was lost: Google may have created it then (the token
                     # is now spent). Upload again rather than risk a missing photo; flag it.
                     self._flag(u, "create_unconfirmed")
                 self._requeue(u, msg)
                 # Counted in the ledger, so a file Google keeps rejecting gives up after a few tries.
-                self._fail_attempt(u, msg, reason="rejected_by_google", cap=MAX_CREATE_TRIES)
+                self._fail_attempt(u, msg, reason="rejected_by_google",
+                                   cap=MAX_CREATE_TRIES if temporary else REJECT_TRIES)
         journal.append(done_entries, self.journal_path)
         self._last_progress = time.monotonic()
         self._complete_parents()
+        if storage_full:
+            self._wait("storage", 1800, "Google storage for this account is full. Free up space or add "
+                       "storage, then press Resume.")
+            return False
         return True
 
     def _put_back(self, batch: list[Unit]) -> None:
@@ -1178,7 +1295,20 @@ class Uploader:
         elif isinstance(e, AuthError):
             self._on_auth_error(e)
         elif isinstance(e, ApiError):
-            if e.kind == "quota":
+            if e.kind == "rate":
+                # Google: wait at least 30 s after a 429. Ordinary slowdown, not a failure.
+                self._create_rate_wait = min(600.0, max(30.0, e.retry_after or 0, self._create_rate_wait * 2))
+                log.info("Album-adds rate-limited by Google; waiting %ds", self._create_rate_wait)
+                self._create_sleep(self._create_rate_wait)
+                return
+            self._create_rate_wait = 0.0
+            if e.kind == "storage":
+                self._wait("storage", 1800, "Google storage for this account is full. Free up space or add "
+                           "storage, then press Resume.")
+            elif e.kind == "auth_scope":
+                self._wait("blocked", 300, "Photo Mover is missing a Google permission. Sign in again and "
+                           "tick every box, then press Resume.")
+            elif e.kind == "quota":
                 self._wait_quota(self.quota.mark_exhausted())
             elif e.kind == "auth":
                 self._wait("auth", 30, "Google sign-in stopped working. Sign in again in Setup.")
@@ -1186,9 +1316,10 @@ class Uploader:
                 self._wait("blocked", 300, f"Google refused to add items ({e.args[0][:200]}). Press Resume "
                            "after fixing it.")
             else:
-                self._create_failed(str(e), e.retry_after)
+                self._create_failed(str(e), e.retry_after,
+                                    outage=e.kind in ("server", "timeout", "network"))
 
-    def _create_failed(self, why: str, retry_after: float | None = None) -> bool:
+    def _create_failed(self, why: str, retry_after: float | None = None, outage: bool = False) -> bool:
         """A failed album-add that isn't quota/sign-in. Back off; after several in a row, stop
         and ask for attention instead of retrying forever. Always returns False (stop for now)."""
         self._note_error()
@@ -1196,25 +1327,42 @@ class Uploader:
         log.warning("Adding items to Google Photos failed (%s); attempt %d", why, self._create_fail_streak)
         if self._create_fail_streak >= CREATE_FAIL_BLOCK:
             self._create_fail_streak = 0
+            if outage:
+                # Google itself is down: wait it out and carry on by itself.
+                self._outage_wait = min(OUTAGE_WAIT_MAX, max(OUTAGE_WAIT_MIN, self._outage_wait * 2))
+                self._wait("google", self._outage_wait, f"Google Photos is having problems ({why[:150]}). "
+                           f"Nothing is lost; trying again in {int(self._outage_wait // 60)} min.")
+                return False
             self._wait("blocked", 600, f"Google keeps refusing to add uploaded items to albums ({why[:200]}). "
                        "Retrying every 10 minutes; press Resume to retry now.")
         else:
-            time.sleep(min(120.0, backoff_seconds(self._create_fail_streak + 1, retry_after)))
+            self._create_sleep(min(120.0, backoff_seconds(self._create_fail_streak + 1, retry_after)))
         return False
 
+    def _create_sleep(self, seconds: float) -> None:
+        """Sleep in the create thread, waking early on Stop (items stay safely queued)."""
+        self._stop.wait(seconds)
+
     def _mark_done(self, u: Unit, media_id: str) -> None:
+        # Status, flags and the copy's path change in ONE transaction (a crash in between used to
+        # leave "done" without the date_fixed note); the copy is deleted only after the commit.
+        copy = u.row.get("upload_path") if u.kind == "file" else None
         with self.db.write():
             if u.kind == "file":
+                extra: dict[str, Any] = {}
+                if copy:
+                    extra = {"upload_path": None, "flags": _add_flag(u.row["flags"], "date_fixed")}
                 self.db.set_status(u.id, "done", reason=None, media_item_id=media_id, uploaded_at=now_iso(),
-                                   upload_token=None, session_url=None, last_error=None)
+                                   upload_token=None, session_url=None, last_error=None, **extra)
+                if copy:
+                    u.row["upload_path"], u.row["flags"] = None, extra["flags"]
             else:
                 self._upd_part(u.id, status="done", media_item_id=media_id, uploaded_at=now_iso(),
                                upload_token=None, session_url=None, last_error=None)
         if u.kind == "file":
             self.stats["files_done"] += 1
-            if u.row.get("upload_path"):
-                fixers.remove_work_file(u.row["upload_path"], self.settings)
-                self._upd_file(u.id, upload_path=None, flags=_add_flag(u.row["flags"], "date_fixed"))
+            if copy:
+                fixers.remove_work_file(copy, self.settings)
         else:
             self.stats["pieces_done"] += 1
             if u.part and u.part.get("work_path"):
@@ -1343,14 +1491,18 @@ def eta_seconds(remaining_bytes: int, speed_bps: float) -> float | None:
     return remaining_bytes / speed_bps
 
 
-def progress_numbers(db: Database) -> dict[str, Any]:
+def progress_numbers(db: Database, summary: dict[str, Any] | None = None) -> dict[str, Any]:
     """Overall progress by bytes for the big bar (all runs, whole library)."""
-    s = reports.summary(db)
+    s = summary if summary is not None else reports.summary(db)
     up, rem = s["uploaded"], s["remaining"]
     nf = s["needs_fix"]
     total = up["bytes"] + rem["bytes"] + nf["bytes"]
     pct = (100.0 * up["bytes"] / total) if total else 0.0
     return {"uploaded_bytes": up["bytes"], "uploaded_files": up["count"], "remaining_bytes": rem["bytes"] + nf["bytes"],
             "remaining_files": rem["count"] + nf["count"], "total_bytes": total,
-            "percent": round(pct, 2) if total else 0.0, "done": total > 0 and rem["count"] == 0}
+            "percent": round(pct, 2) if total else 0.0,
+            # Big videos still waiting to be split count as left to do (e.g. ffmpeg was missing and
+            # has been installed since), unless the user chose to skip them.
+            "done": total > 0 and rem["count"] == 0 and (
+                nf["count"] == 0 or db.get_settings().get("big_video_action") == "skip")}
 

@@ -1,0 +1,233 @@
+"""Second review: places where the fake Google used to be kinder than the real one.
+
+Each test makes the fake behave like real Google in one awkward way and checks Photo Mover
+copes without losing, failing or duplicating anything.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import random
+import time
+
+import httpx
+import pytest
+
+from photomover import auth as authm
+from photomover import planner, uploader, verify
+from photomover.fakeapi import sign_in_with_fake
+from photomover.fixtures import make_jpeg
+from photomover.photos_api import ApiError, PhotosClient, classify_response
+from photomover.quota import QuotaCounter
+from photomover.scanner import add_source, run_pipeline
+
+
+def _setup(db, fake, tmp_path, folders=1, per=3, before_scan=None):
+    root = tmp_path / "Volumes" / "Archive" / "Photos"
+    rnd = random.Random(2)
+    paths = []
+    for f in range(folders):
+        d = root / f"Folder {f:03d}"
+        d.mkdir(parents=True)
+        for i in range(per):
+            p = d / f"IMG_{i}.jpg"
+            p.write_bytes(make_jpeg(300 + rnd.randint(0, 300), 300, color=(f, i, 9),
+                                    exif_date="2020:01:02 03:04:05"))
+            paths.append(p)
+    if before_scan:
+        before_scan(paths)
+    r = add_source(db, str(root))
+    assert r.ok, r.message
+    run_pipeline(db, [r.source_id], keep_awake=False)
+    a = authm.AuthManager(db)
+    sign_in_with_fake(a, fake)
+    c = PhotosClient(a.token_provider(), QuotaCounter(db), timeout_read=5)
+    return a, c, paths
+
+
+def _run(db, c, a, seconds=120, until=None):
+    up = uploader.Uploader(db, c, a, keep_awake=False, account=a.email)
+    up.start()
+    end = time.monotonic() + seconds
+    while up.running and time.monotonic() < end:
+        if until and until(up):
+            break
+        time.sleep(0.1)
+    still = up.running
+    phase, msg = up.phase, up.message
+    up.stop(wait=20)
+    return still, phase, msg
+
+
+def _counts(db):
+    return {r["status"]: r["n"] for r in db.query("SELECT status, COUNT(*) n FROM files GROUP BY status")}
+
+
+def _resp(code, message, status="", details=None):
+    body = {"error": {"code": code, "status": status, "message": message}}
+    if details:
+        body["error"]["details"] = details
+    return httpx.Response(code, json=body, request=httpx.Request("GET", "http://x"))
+
+
+@pytest.mark.parametrize("code,status,message,kind", [
+    (403, "RESOURCE_EXHAUSTED", "The user's Drive storage quota has been exceeded.", "storage"),
+    (400, "FAILED_PRECONDITION", "Storage is full", "storage"),
+    (403, "PERMISSION_DENIED", "Request had insufficient authentication scopes.", "auth_scope"),
+    (429, "RESOURCE_EXHAUSTED", "Quota exceeded for quota metric 'All requests' and limit 'All requests per day'",
+     "quota"),
+    (429, "RESOURCE_EXHAUSTED", "Too many requests", "rate"),
+    (503, "UNAVAILABLE", "Backend error", "server"),
+])
+def test_classify_response(code, status, message, kind):
+    assert classify_response(_resp(code, message, status)).kind == kind
+
+
+def test_error_details_are_kept_in_the_message():
+    e = classify_response(_resp(403, "Permission denied", "PERMISSION_DENIED", details=[
+        {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SERVICE_DISABLED",
+         "metadata": {"service": "photoslibrary.googleapis.com"}}]))
+    assert e.kind == "not_enabled"
+    assert "photoslibrary.googleapis.com" in str(e)
+
+
+def test_batch_get_with_repeated_ids(db, fake, tmp_path):
+    """Real Google refuses a batchGet that names an id twice (identical files share one item)."""
+    a, c, _ = _setup(db, fake, tmp_path, per=1)
+    assert not _run(db, c, a)[0]
+    mid = db.scalar("SELECT media_item_id FROM files WHERE status='done'")
+    res = c.batch_get([mid, mid, "nope"])
+    assert [r.found for r in res] == [True, True, False]
+
+
+def test_identical_files_verify_and_library_matches_count_as_verified(db, fake, tmp_path):
+    """Google dedupes identical bytes and may return an item this app can't read back."""
+    fake.dedupe = True
+
+    def prep(paths):
+        paths[1].write_bytes(paths[0].read_bytes())  # an exact copy under another name
+        fake.preexisting.add(hashlib.sha256(paths[2].read_bytes()).hexdigest())
+
+    a, c, paths = _setup(db, fake, tmp_path, per=3, before_scan=prep)
+    assert not _run(db, c, a)[0]
+    out = verify.verify(db, c)
+    rows = db.query("SELECT status, flags FROM files WHERE status NOT IN ('skipped','duplicate')")
+    assert rows and all(r["status"] == "verified" for r in rows), (rows, out)
+    assert any("matched_existing" in (r["flags"] or "") for r in rows)
+    assert out["counts"].get("matched_existing", 0) >= 1
+
+
+def test_google_outage_waits_instead_of_failing_files(db, fake, tmp_path, monkeypatch):
+    """A long Google outage used to burn every file's attempts and leave them failed."""
+    monkeypatch.setattr(uploader, "OUTAGE_WAIT_MIN", 1.0)
+    monkeypatch.setattr(uploader, "OUTAGE_WAIT_MAX", 2.0)
+    a, c, _ = _setup(db, fake, tmp_path, folders=2, per=4)
+    db.set_setting("max_attempts", 3)
+    seen = set()
+    fake.outage_until = time.time() + 8
+    still, *_ = _run(db, c, a, seconds=180, until=lambda up: seen.add(up.phase) and False)
+    assert not still
+    counts = _counts(db)
+    assert counts.get("failed", 0) == 0, counts
+    assert counts.get("done") == 8, counts
+    assert "waiting_google" in seen
+
+
+@pytest.mark.parametrize("where", ["upload", "item"])
+def test_google_storage_full_pauses_without_failing(db, fake, tmp_path, where):
+    a, c, _ = _setup(db, fake, tmp_path, per=3)
+    db.set_setting("album_mode", "flat")
+    fake.storage_full = where
+    still, phase, msg = _run(db, c, a, seconds=60, until=lambda up: up.phase == "storage_full")
+    assert phase == "storage_full", (phase, msg)
+    assert "storage" in msg.lower()
+    assert _counts(db).get("failed", 0) == 0
+    # Space freed: it carries on by itself.
+    fake.storage_full = None
+    still, phase, msg = _run(db, c, a, seconds=120)
+    assert not still, (phase, msg)
+    assert _counts(db).get("done") == 3
+
+
+def test_missing_permission_says_sign_in_again(db, fake, tmp_path):
+    a, c, _ = _setup(db, fake, tmp_path, per=1)
+    fake.inject("upload", "403scope")
+    still, phase, msg = _run(db, c, a, seconds=60, until=lambda up: up.phase == "blocked")
+    assert phase == "blocked"
+    assert "sign in again" in msg.lower()
+    assert _counts(db).get("failed", 0) == 0
+
+
+def test_album_add_429_without_retry_after_waits_30s(db, fake, tmp_path, monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(uploader.Uploader, "_create_sleep", lambda self, s: sleeps.append(s))
+    a, c, _ = _setup(db, fake, tmp_path, per=2)
+    fake.inject("batchCreate", "429bare", "429bare")
+    still, *_ = _run(db, c, a)
+    assert not still
+    assert _counts(db).get("done") == 2
+    assert sleeps[:2] == [30.0, 60.0], sleeps
+
+
+@pytest.mark.parametrize("code", [400, 403, 404])
+def test_deleted_album_recreated_once(db, fake, tmp_path, code):
+    a, c, _ = _setup(db, fake, tmp_path, folders=1, per=3)
+    planner.plan_albums(db)
+    r = db.query("SELECT id, title FROM albums")[0]
+    gid = c.create_album(r["title"])
+    with db.write() as cc:
+        cc.execute("UPDATE albums SET google_album_id=? WHERE id=?", (gid, r["id"]))
+    fake.delete_album(gid, code)
+    assert c.album_exists(gid) is False
+    still, *_ = _run(db, c, a)
+    assert not still
+    assert _counts(db).get("done") == 3
+    assert len(fake.albums) == 1  # recreated exactly once
+    new = db.scalar("SELECT google_album_id FROM albums WHERE id=?", (r["id"],))
+    assert new and new != gid and all(it.album_id == new for it in fake.items.values())
+
+
+def test_album_exists_unknown_on_network_error(db, fake, tmp_path):
+    a, c, _ = _setup(db, fake, tmp_path, per=1)
+    gid = c.create_album("x")
+    fake.inject("albums", "503", "503", "503", "503", "503", "503")
+    assert c.album_exists(gid) is None
+
+
+def test_one_bad_item_does_not_reupload_the_rest(db, fake, tmp_path, monkeypatch):
+    """Google refusing a whole batch over one item: split with the same tokens, no re-uploads."""
+    monkeypatch.setattr(uploader, "MAX_CREATE_TRIES", 2)
+    a, c, _ = _setup(db, fake, tmp_path, per=6)
+    db.set_setting("album_mode", "flat")
+    orig = c.batch_create
+
+    def picky(items, album_id=None):
+        if any(name == "IMG_3.jpg" for _, name in items):
+            raise ApiError("client", "400 INVALID_ARGUMENT: Request contains an invalid media item", status=400)
+        return orig(items, album_id)
+
+    c.batch_create = picky
+    uploads = {"n": 0}
+    orig_up = c.upload_raw
+
+    def counting(*x, **k):
+        uploads["n"] += 1
+        return orig_up(*x, **k)
+
+    c.upload_raw = counting
+    still, *_ = _run(db, c, a, seconds=180)
+    assert not still
+    rows = {r["relpath"].rsplit("/", 1)[-1]: r for r in db.query("SELECT relpath, status, reason FROM files")}
+    assert rows["IMG_3.jpg"]["status"] == "failed"
+    assert rows["IMG_3.jpg"]["reason"] == "rejected_by_google"
+    assert sum(1 for r in rows.values() if r["status"] == "done") == 5
+    assert uploads["n"] == 5 + uploader.REJECT_TRIES, uploads
+
+
+def test_client_file_without_secret_explains_what_to_do():
+    import json as _json
+
+    from photomover.auth import AuthError, parse_client_config
+    with pytest.raises(AuthError) as ei:
+        parse_client_config(_json.dumps({"installed": {"client_id": "1-x.apps.googleusercontent.com"}}))
+    assert "only once" in str(ei.value) and "NEW" in str(ei.value)

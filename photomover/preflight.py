@@ -19,7 +19,8 @@ OTHER = "other"
 
 
 def ext_of(name: str) -> str:
-    return os.path.splitext(name)[1].lower()
+    # "IMG_1.jpg " (trailing space) is still a JPEG.
+    return os.path.splitext(name.rstrip())[1].lower()
 
 
 def media_kind(ext: str) -> str:

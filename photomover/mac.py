@@ -315,6 +315,8 @@ def choose_folders() -> tuple[list[str], str | None]:
     if not shutil.which("osascript"):
         return [], "The native folder picker is only available on macOS. Type the folder path instead."
     script = (
+        # Bring the dialog to the front; otherwise it often opens hidden behind the browser.
+        "activate\n"
         'set theFolders to choose folder with prompt "Choose photo folders on your external drive" '
         'default location (POSIX file "/Volumes") with multiple selections allowed\n'
         'set out to ""\n'

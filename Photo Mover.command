@@ -13,7 +13,10 @@
 # ---------------------------------------------------------------------------
 
 UV_VERSION="0.11.32"
-APP_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+# Settings from the person's own shell setup (conda, pyenv, ...) must not leak into Photo Mover.
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONSAFEPATH VIRTUAL_ENV CONDA_PREFIX CDPATH \
+      UV_PYTHON UV_INDEX_URL UV_EXTRA_INDEX_URL UV_DEFAULT_INDEX UV_INDEX UV_CONFIG_FILE UV_OFFLINE
+APP_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 TOOLS_DIR="$HOME/PhotoMover/tools"
 UV="$TOOLS_DIR/uv"
 LAUNCH_LOG="$HOME/PhotoMover/logs/launcher.log"
@@ -45,7 +48,12 @@ echo "  Photo Mover"
 echo "=============================================================="
 log "launcher start: dir=$APP_DIR args=$* macOS=$(sw_vers -productVersion 2>/dev/null) arch=$(uname -m)"
 
-cd "$APP_DIR" || { echo "Cannot open the Photo Mover folder: $APP_DIR"; pause_and_exit 1; }
+cd "$APP_DIR" || {
+    echo "Cannot open the Photo Mover folder: $APP_DIR"
+    echo "If it is in Downloads, Desktop or Documents, move it into your home folder"
+    echo "(Finder: Go menu > Home) and double-click 'Photo Mover.command' there."
+    pause_and_exit 1
+}
 
 if [ "$(uname)" != "Darwin" ]; then
     echo "Note: this launcher is meant for macOS (continuing anyway)."
@@ -63,6 +71,16 @@ case "$APP_DIR" in
         pause_and_exit 1
         ;;
 esac
+
+if ! ls "$APP_DIR" >/dev/null 2>&1; then
+    echo "macOS blocked Terminal from opening this folder:"
+    echo "    $APP_DIR"
+    echo
+    echo "Move the whole photo-mover folder into your home folder (in Finder: Go menu >"
+    echo "Home, or Shift-Command-H) and double-click 'Photo Mover.command' there."
+    log "refused: cannot list app dir (privacy permission) $APP_DIR"
+    pause_and_exit 1
+fi
 
 if [ ! -f "$APP_DIR/pyproject.toml" ] || [ ! -d "$APP_DIR/photomover" ]; then
     echo "This file must stay inside the Photo Mover folder (next to the 'photomover' folder)."
