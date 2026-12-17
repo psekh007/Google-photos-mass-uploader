@@ -77,6 +77,7 @@ class Unit:
     create_tries: int = 0
     transfer: Transfer = field(default_factory=Transfer)
     stage: str = "queued"
+    net_epoch: int = 0  # Uploader._net_epoch when this unit's current request started
 
     @property
     def key(self) -> tuple[str, int]:
@@ -160,6 +161,10 @@ class Uploader:
         self._last_refill = 0.0
         self._recent_errors: deque[float] = deque(maxlen=200)
         self._waiting: tuple[str, float] | None = None  # (kind, recheck at monotonic)
+        # Internet state as the uploader knows it. _net_epoch goes up on every change (lost or back),
+        # so a worker can tell whether the connection dropped at any point during its request.
+        self._net_down = False
+        self._net_epoch = 0
         self._error_notified = 0.0
         self.awake = mac.KeepAwake()
 
@@ -188,6 +193,8 @@ class Uploader:
         self._pause.clear()
         self._chunk_pause.clear()
         with self._lock:
+            if self._waiting is not None and self._waiting[0] == "network":
+                self._net_changed(False)
             self._waiting = None  # user asked to retry now (e.g. after fixing a permission)
             self._not_before.clear()
         if self.running:
@@ -368,6 +375,8 @@ class Uploader:
             first = self._announced != kind
             self._announced = kind
             self._waiting = (kind, time.monotonic() + recheck_s)
+            if kind == "network":
+                self._net_changed(True)
         phase = {"quota": "daily_limit", "network": "waiting_network", "drive": "waiting_drive",
                  "auth": "signed_out", "blocked": "blocked", "space": "waiting_space",
                  "google": "waiting_google", "storage": "storage_full"}.get(kind, kind)
@@ -380,6 +389,17 @@ class Uploader:
                           message, level=lvl)
             if kind in ("quota", "drive", "network", "auth", "blocked", "google", "storage"):
                 self.notify(kind, "Photo Mover", message)
+
+    def _net_changed(self, down: bool) -> None:
+        """Record that the internet went down / came back (call with self._lock held)."""
+        if self._net_down != down:
+            self._net_down = down
+            self._net_epoch += 1
+
+    def _offline_during(self, u: Unit) -> bool:
+        """True if the internet is (or was, at any point during u's request) known to be down."""
+        with self._lock:
+            return self._net_down or self._net_epoch != u.net_epoch
 
     def _handle_waiting(self) -> bool:
         """True while we're waiting for something outside our control."""
@@ -394,6 +414,8 @@ class Uploader:
         if kind == "network":
             ok = self.client.probe_internet()
             if ok:
+                with self._lock:
+                    self._net_changed(False)
                 self.client.reset_connections()
                 self.db.event("network_back", "Internet connection is back; continuing")
             else:
@@ -717,6 +739,8 @@ class Uploader:
         u.size = size
         u.stage = "uploading"
         u.transfer = Transfer(last_progress=time.monotonic(), on_bytes=self._on_bytes)
+        with self._lock:
+            u.net_epoch = self._net_epoch
         try:
             token = self._upload_bytes(u, path, size)
         except Cancelled:
@@ -757,6 +781,7 @@ class Uploader:
             self.stats["bytes"] += size
             self._create_q.append(u)
             self._announced = None
+            self._net_changed(False)  # bytes got through: the internet works
             self._outage.clear()
             self._outage_wait = 0.0
         self._last_progress = time.monotonic()
@@ -1047,10 +1072,25 @@ class Uploader:
                        "(Photos turned on for the account? Library API enabled?), then press Resume.")
             return
         if e.kind in ("network", "timeout"):
+            # Decide "offline" from what was true while the request ran, not only from a probe now:
+            # with several workers, another one may already have seen the drop and put us in
+            # waiting_network, and the connection may even be back by the time this thread gets
+            # here. A probe alone would then say "online" and the file would be charged an attempt.
+            if self._offline_during(u):
+                self._requeue_soft(u)
+                with self._lock:  # still down but nobody waiting on it (e.g. a quota wait replaced it)
+                    rewait = self._net_down and (self._waiting is None or self._waiting[0] != "network")
+                if rewait:
+                    self._wait("network", 15, "The internet connection dropped. Continuing automatically "
+                               "when it's back.")
+                return
             if not self.client.probe_internet():
                 self._requeue_soft(u)
                 self._wait("network", 15, "The internet connection dropped. Continuing automatically "
                            "when it's back.")
+                return
+            if self._offline_during(u):  # another worker saw the drop while we were probing
+                self._requeue_soft(u)
                 return
         if e.kind == "rate":
             # Per-minute limit: slow down. Not the file's fault, so no attempt is counted.
