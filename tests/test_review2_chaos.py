@@ -141,3 +141,69 @@ def test_date_copy_survives_a_leftover_from_a_crashed_run(db, tmp_path):
     out = fixers.make_date_copy(row, str(src), settings)
     assert out.endswith("7_IMG_9.jpg")
     assert sorted(p.name for p in wd.iterdir()) == ["7_IMG_9.jpg"]  # no temp files left
+
+
+def _names(fake):
+    import collections
+    return collections.Counter(i.filename for i in fake.items.values())
+
+
+def test_lost_album_add_reply_makes_no_duplicates(db, fake, tmp_path):
+    """Google created the batch but the reply was lost: the album is checked, nothing re-uploaded."""
+    a, c, _ = _setup(db, fake, tmp_path, per=3)
+    fake.inject("batchCreate", "lost_reply")
+    assert not _run(db, c, a)[0]
+    assert set(_names(fake).values()) == {1}, _names(fake)
+    rows = db.query("SELECT status, flags FROM files")
+    assert all(r["status"] == "done" and "create_recovered" in r["flags"] for r in rows)
+    # The recovered ids are real and verify.
+    from photomover import verify
+    verify.verify(db, c)
+    assert db.scalar("SELECT COUNT(*) FROM files WHERE status='verified'") == 3
+
+
+def test_lost_reply_item_not_in_album_is_uploaded_again(db, fake, tmp_path, monkeypatch):
+    a, c, _ = _setup(db, fake, tmp_path, per=2)
+    fake.inject("batchCreate", "lost_reply")
+    monkeypatch.setattr(c, "album_items_page", lambda gid, tok=None: ([], None))
+    assert not _run(db, c, a)[0]
+    rows = db.query("SELECT status, flags FROM files")
+    assert all(r["status"] == "done" and "create_unconfirmed" in r["flags"] for r in rows)
+
+
+def test_album_check_waits_when_google_is_busy(db, fake, tmp_path, monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(uploader.Uploader, "_create_sleep", lambda self, s: sleeps.append(s))
+    a, c, _ = _setup(db, fake, tmp_path, per=3)
+    fake.inject("batchCreate", "lost_reply")
+    fake.inject("search", "429", "503")
+    assert not _run(db, c, a)[0]
+    assert set(_names(fake).values()) == {1}, _names(fake)
+    assert db.scalar("SELECT COUNT(*) FROM files WHERE status='done'") == 3
+
+
+def test_album_check_after_a_crash_with_an_old_token(db, fake, tmp_path):
+    """Crash right after an album-add was sent; on restart its upload token is too old to reuse.
+    The album is still checked first, so nothing is uploaded twice."""
+    from photomover import planner
+    a, c, paths = _setup(db, fake, tmp_path, per=2)
+    planner.plan_albums(db)
+    alb = db.one("SELECT id, title FROM albums")
+    gid = c.create_album(alb["title"])
+    rows = db.query("SELECT id, relpath, size FROM files ORDER BY id")
+    toks = []
+    for r in rows:
+        p = tmp_path / "Volumes" / "Archive" / "Photos" / r["relpath"]
+        toks.append(c.upload_raw(str(p), r["size"], p.name))
+    c.batch_create([(t, (tmp_path / r["relpath"]).name) for t, r in zip(toks, rows, strict=True)], gid)
+    # ...the app crashed before it saw the reply:
+    with db.write() as cc:
+        cc.execute("UPDATE albums SET google_album_id=? WHERE id=?", (gid, alb["id"]))
+        for t, r in zip(toks, rows, strict=True):
+            cc.execute("UPDATE files SET status='uploaded_bytes', upload_token=?, "
+                       "upload_token_at='2020-01-01T00:00:00+00:00', create_attempted_at='2020-01-01T00:00:00+00:00', "
+                       "album_id=? WHERE id=?", (t, alb["id"], r["id"]))
+    assert not _run(db, c, a)[0]
+    assert set(_names(fake).values()) == {1}, _names(fake)
+    rows = db.query("SELECT status, flags FROM files")
+    assert all(r["status"] == "done" and "create_recovered" in r["flags"] for r in rows), [tuple(r) for r in rows]

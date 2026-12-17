@@ -117,6 +117,7 @@ FLAGS = {
     "fixed_via_derivatives": "Too big: uploaded as split/re-encoded pieces",
     "create_unconfirmed": "Google may have created this item during a crash; re-checked",
     "matched_existing": "Google matched it to a copy already in the library",
+    "create_recovered": "Already added by Google (its reply was lost); not uploaded again",
 }
 
 # --------------------------------------------------------------------------- schema

@@ -541,6 +541,19 @@ class PhotosClient:
                 return False
             return None
 
+    def album_items_page(self, album_id: str, page_token: str | None = None
+                         ) -> tuple[list[tuple[str, str]], str | None]:
+        """One page (up to 100) of the items this app added to one album: [(id, filename)], next token.
+        Only used to check, after a lost reply, whether Google already created some items
+        (so they aren't uploaded twice). Never used to decide what to upload."""
+        body: dict[str, Any] = {"albumId": album_id, "pageSize": 100}
+        if page_token:
+            body["pageToken"] = page_token
+        data = self._json("POST", self.ep["photos"] + "/mediaItems:search", json=body)
+        items = [(str(m.get("id")), str(m.get("filename") or "")) for m in data.get("mediaItems") or []
+                 if isinstance(m, dict) and m.get("id")]
+        return items, (str(data["nextPageToken"]) if data.get("nextPageToken") else None)
+
     def probe(self) -> dict[str, Any]:
         """Cheap permission check (1 request): lists at most one app-created album.
         Never used to decide what is uploaded."""

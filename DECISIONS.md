@@ -196,12 +196,16 @@ uploaded that Google lacked, no change to the source drive. Fixed from what it f
 - A file edited while it was half-uploaded now uploads after one rescan (it needed two).
 - Stop/Quit no longer waits 30 s per upload thread in turn; one shared time limit.
 
-**Decision needed (asked, not changed): a lost reply when adding to Google Photos.** If the connection drops after
-Google created a batch of up to 50 items but before its answer arrives, the app can't know they exist and uploads
-them again: up to 50 duplicates, rarely (it needs a dropped connection at that exact moment). The fix is to look in
-that one album at Google for the missing items before re-uploading. That reads back from Google Photos, which the
-spec rules out ("Never re-list Google Photos"), so it is left for the owner to decide. Until then the app errs on the
-side of duplicates rather than missing photos, and marks these files "create_unconfirmed" in the report.
+**Lost reply when adding to Google Photos (owner approved an exception to "never re-list Google Photos").**
+If the connection drops after Google created a batch (up to 50 items) but before its answer arrives, the upload
+tokens are used up and the app can't tell whether the items exist. It now looks in **that one album** at Google
+(app-created items only, up to 100 per request) for the missing file names, ignoring items the ledger already knows,
+and adopts what it finds (flag *create_recovered*) instead of uploading again. Only items not found are uploaded
+again (flag *create_unconfirmed*). This happens only after a lost reply, also after a crash; normal resume logic
+still comes from the ledger alone. If Google is busy or the daily limit is reached, the check waits and is tried
+again rather than risk duplicates. Limits: in *flat* album mode (no albums) there is no cheap place to look, so the
+old behaviour stays (re-upload, possible duplicates); a check costs one request per 100 items in the album
+(at most ~200 for a full album).
 
 **Known, not changed:**
 - Files that are corrupt but have a photo/video extension are still tried (Google may accept some); if Google

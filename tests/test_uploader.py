@@ -192,15 +192,17 @@ def test_hang_times_out_and_retries(env):
 
 
 def test_lost_batchcreate_reply_never_loses_files(env):
-    """Google created the items but the reply never arrived. Every file must still end up done.
-    The retry can't prove creation, so those files are re-uploaded and flagged (duplicates in
-    Google are possible, but never a missing photo)."""
+    """Google created the items but the reply never arrived. Every file must still end up done,
+    and the items Google already made are found in their album, not uploaded twice."""
+    import collections
     env.fake.inject("batchCreate", "lost_reply")
     up = run(env.uploader(), timeout=120)
     assert up.phase == "done"
     assert {r for r, s in env.status().items() if s == "done"} == expected_uploads(env)
-    flagged = env.db.scalar("SELECT COUNT(*) FROM files WHERE flags LIKE '%create_unconfirmed%'")
+    flagged = env.db.scalar("SELECT COUNT(*) FROM files WHERE flags LIKE '%create_recovered%'")
     assert flagged >= 1
+    per_album = collections.Counter((i.album_id, i.filename) for i in env.fake.items.values())
+    assert max(per_album.values()) == 1, per_album
 
 
 def test_rejected_item_fails_after_cap_and_others_finish(env):

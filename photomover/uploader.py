@@ -51,7 +51,8 @@ CREATE_FAIL_BLOCK = 6  # consecutive failed album-adds before pausing with "need
 OUTAGE_ERRORS = 5
 OUTAGE_WAIT_MIN = 60.0  # first pause when Google looks down; doubles up to OUTAGE_WAIT_MAX
 OUTAGE_WAIT_MAX = 900.0
-REJECT_TRIES = 2  # re-uploads for an item Google rejects for a reason that isn't temporary
+REJECT_TRIES = 2
+LOOKUP_MAX_PAGES = 250  # an album holds at most 20,000 items = 200 pages of 100  # re-uploads for an item Google rejects for a reason that isn't temporary
 
 
 # ---------------------------------------------------------------------------- units
@@ -433,7 +434,9 @@ class Uploader:
         reset = pend = 0
         for r in self.db.query("SELECT f.*, s.volume_uuid, s.root_relpath AS src_root FROM files f "
                                "JOIN sources s ON s.id=f.source_id WHERE f.status='uploaded_bytes'"):
-            if r["upload_token"] and _iso_age(r["upload_token_at"]) < safe:
+            # A create that was sent but never confirmed goes through the album-add path even with an
+            # old token: if Google says the token is used up, the album is checked before re-uploading.
+            if r["upload_token"] and (_iso_age(r["upload_token_at"]) < safe or r["create_attempted_at"]):
                 u = self._file_unit(dict(r))
                 if u:
                     u.token, u.stage = r["upload_token"], "creating"
@@ -447,7 +450,7 @@ class Uploader:
         for p in self.db.query("SELECT * FROM parts WHERE status='uploaded_bytes'"):
             f = self.db.one("SELECT f.*, s.volume_uuid, s.root_relpath AS src_root FROM files f "
                             "JOIN sources s ON s.id=f.source_id WHERE f.id=?", (p["file_id"],))
-            if f and p["upload_token"] and _iso_age(p["upload_token_at"]) < safe:
+            if f and p["upload_token"] and (_iso_age(p["upload_token_at"]) < safe or p["create_attempted_at"]):
                 u = self._part_unit(dict(f), dict(p))
                 u.token, u.stage = p["upload_token"], "creating"
                 u.create_tries = 1 if p["create_attempted_at"] else 0
@@ -1231,6 +1234,18 @@ class Uploader:
             if e.kind in ("client", "not_found"):
                 # Google rejects the whole batch, usually because of one item. Try the halves with
                 # the same upload tokens (no re-upload) until the bad item is on its own.
+                unconf = [u for u in batch if u.key in retry_ids]
+                if unconf and len(batch) > 1:
+                    # Items whose earlier add may have worked are checked all together (one album
+                    # search), not one by one as the halving would.
+                    rest = [u for u in batch if u.key not in retry_ids]
+                    for u in rest:
+                        u.create_tries = max(0, u.create_tries - 1)
+                    msgs = {u.key: f"Google could not add the item: {e}" for u in unconf}
+                    if not self._settle_unconfirmed(album_id, gid, unconf, msgs):
+                        self._put_back(rest)
+                        return False
+                    return self._create_batch(album_id, rest) if rest else True
                 if len(batch) > 1:
                     for u in batch:  # the request was refused as a whole: nothing was created
                         u.create_tries = max(0, u.create_tries - 1)
@@ -1240,6 +1255,10 @@ class Uploader:
                         return False
                     return self._create_batch(album_id, batch[half:])
                 u = batch[0]
+                if u.key in retry_ids:
+                    # Its earlier album-add may have worked (reply lost): the token is spent now.
+                    return self._settle_unconfirmed(album_id, gid, [u], {u.key: f"Google could not add the "
+                                                                          f"item: {e}"})
                 self._requeue(u, f"Google could not add the item: {e}")
                 self._fail_attempt(u, f"Google could not add the item: {e}", reason="rejected_by_google",
                                    cap=REJECT_TRIES)
@@ -1254,6 +1273,8 @@ class Uploader:
         self._create_fail_streak = 0
         done_entries = []
         storage_full = False
+        unconfirmed: list[Unit] = []
+        unconfirmed_msg: dict[Any, str] = {}
         for u, r in zip(batch, results, strict=True):
             if r.ok and r.media_item_id:
                 self._mark_done(u, r.media_item_id)
@@ -1269,8 +1290,10 @@ class Uploader:
                 temporary = r.code in (4, 8, 10, 13, 14) or r.code is None
                 if u.key in retry_ids:
                     # The previous call's reply was lost: Google may have created it then (the token
-                    # is now spent). Upload again rather than risk a missing photo; flag it.
-                    self._flag(u, "create_unconfirmed")
+                    # is now spent). Look in the album before uploading it again.
+                    unconfirmed.append(u)
+                    unconfirmed_msg[u.key] = msg
+                    continue
                 self._requeue(u, msg)
                 # Counted in the ledger, so a file Google keeps rejecting gives up after a few tries.
                 self._fail_attempt(u, msg, reason="rejected_by_google",
@@ -1278,11 +1301,76 @@ class Uploader:
         journal.append(done_entries, self.journal_path)
         self._last_progress = time.monotonic()
         self._complete_parents()
+        if unconfirmed and not self._settle_unconfirmed(album_id, gid, unconfirmed, unconfirmed_msg):
+            return False
         if storage_full:
             self._wait("storage", 1800, "Google storage for this account is full. Free up space or add "
                        "storage, then press Resume.")
             return False
         return True
+
+    def _settle_unconfirmed(self, album_id: int | None, gid: str | None, units: list[Unit],
+                            msgs: dict[Any, str]) -> bool:
+        """Items whose album-add reply was lost earlier: Google may already have them. Look in
+        their album (the owner approved this one exception to "never re-list Google Photos") and
+        adopt what's there; upload the rest again. Returns False to stop for now."""
+        found: list[tuple[Unit, str]] = []
+        missing = list(units)
+        err: Exception | None = None
+        if gid is not None and album_id is not None:
+            try:
+                found, missing = self._find_in_album(album_id, gid, units)
+            except (ApiError, QuotaExhausted, AuthError) as e:
+                err = e
+        entries = []
+        for u, mid in found:
+            self._mark_done(u, mid)
+            self._flag(u, "create_recovered")
+            entries.append(self._journal_entry(u, mid))
+        journal.append(entries, self.journal_path)
+        if found:
+            self.db.event("create_recovered", f"{len(found)} item(s) were already in Google Photos (the reply to "
+                          "adding them was lost); they were not uploaded again.", level="warning")
+            self._complete_parents()
+        if err is not None and not (isinstance(err, ApiError) and not err.retryable
+                                    and err.kind not in ("quota", "auth", "storage", "auth_scope")):
+            # Couldn't ask Google right now: keep them waiting and ask again later.
+            self._put_back(missing)
+            self._create_error(err)
+            return False
+        for u in missing:
+            # Not in the album: upload again (flagged, in case Google adds it late).
+            self._flag(u, "create_unconfirmed")
+            msg = msgs.get(u.key, "Google could not add the item")
+            self._requeue(u, msg)
+            self._fail_attempt(u, msg, reason="rejected_by_google", cap=MAX_CREATE_TRIES)
+        return True
+
+    def _find_in_album(self, album_id: int, gid: str, units: list[Unit]) -> tuple[list[tuple[Unit, str]],
+                                                                                  list[Unit]]:
+        known = {r[0] for r in self.db.query(
+            "SELECT media_item_id FROM files WHERE album_id=? AND media_item_id IS NOT NULL UNION "
+            "SELECT p.media_item_id FROM parts p JOIN files f ON f.id=p.file_id WHERE f.album_id=? AND "
+            "p.media_item_id IS NOT NULL", (album_id, album_id))}
+        want: dict[str, list[Unit]] = {}
+        for u in units:
+            want.setdefault(u.name, []).append(u)
+        found: list[tuple[Unit, str]] = []
+        token: str | None = None
+        for _ in range(LOOKUP_MAX_PAGES):
+            items, token = self.client.album_items_page(gid, token)
+            for mid, fname in items:
+                lst = want.get(fname)
+                if lst and mid not in known:
+                    known.add(mid)
+                    found.append((lst.pop(0), mid))
+                    if not lst:
+                        del want[fname]
+            if not want or not token:
+                break
+        log.info("Looked for %d unconfirmed item(s) in album %s: %d already there", len(units), album_id,
+                 len(found))
+        return found, [u for lst in want.values() for u in lst]
 
     def _put_back(self, batch: list[Unit]) -> None:
         with self._lock:

@@ -411,6 +411,27 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._authorized() or not self._photos_counted():
                 return
             self._batch_create()
+        elif u.path == "/v1/mediaItems:search":
+            if not self._authorized() or not self._photos_counted():
+                return
+            if self._apply_fault(f.next_fault("search")):
+                return
+            f.requests["search"] += 1
+            body = json.loads(self._read_body() or b"{}")
+            aid = body.get("albumId")
+            size = min(100, int(body.get("pageSize") or 25))
+            start = int(body.get("pageToken") or 0)
+            with f.lock:
+                if aid and aid not in f.albums:
+                    self._album_error(f.deleted_albums.get(aid, 400))
+                    return
+                found = sorted((it for it in f.items.values() if not aid or it.album_id == aid),
+                               key=lambda it: it.created)
+            page = found[start:start + size]
+            out: dict[str, Any] = {"mediaItems": [{"id": it.id, "filename": it.filename} for it in page]}
+            if start + size < len(found):
+                out["nextPageToken"] = str(start + size)
+            self._send(200, out if page else {})
         elif u.path == "/v1/albums":
             if not self._authorized() or not self._photos_counted():
                 return
