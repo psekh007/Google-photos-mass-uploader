@@ -45,9 +45,9 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LAUNCH_LOG"; }
 
 [ -z "$PM_NO_PAUSE" ] && clear 2>/dev/null
 echo "=============================================================="
-echo "  Photo Mover"
+echo "  Photo Mover   (version: $(head -n1 "$(dirname -- "$0")/VERSION" 2>/dev/null | cut -c1-40))"
 echo "=============================================================="
-log "launcher start: dir=$APP_DIR args=$* macOS=$(sw_vers -productVersion 2>/dev/null) arch=$(uname -m)"
+log "launcher start: version=$(head -n1 "$APP_DIR/VERSION" 2>/dev/null) dir=$APP_DIR args=$* macOS=$(sw_vers -productVersion 2>/dev/null) arch=$(uname -m)"
 
 cd "$APP_DIR" || {
     echo "Cannot open the Photo Mover folder: $APP_DIR"
