@@ -146,10 +146,11 @@ body.simple #toasts { bottom: 24px; }
 .s-hint { font-size: 13px !important; margin: 14px 0 0 !important; }
 .s-hint:empty { display: none; }
 
-.s-steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin: 22px 0; }
+.s-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 22px 0; }
 @media (max-width: 720px) { .s-steps, .s-stats { grid-template-columns: 1fr !important; } }
-.s-step { background: var(--bg); border-radius: 18px; padding: 16px 18px; display: flex; gap: 14px; align-items: center;
-  border: 2px solid transparent; }
+.s-step { background: var(--bg); border-radius: 18px; padding: 16px 18px; display: grid;
+  grid-template-columns: 34px minmax(0, 1fr); column-gap: 14px; align-items: center; border: 2px solid transparent; }
+.s-step > div:last-child { min-width: 0; }
 .s-step .dot { width: 34px; height: 34px; border-radius: 50%; flex: none; display: flex; align-items: center;
   justify-content: center; font-weight: 700; background: var(--bg2); color: var(--muted); }
 .s-step.done .dot { background: var(--green-bg); color: var(--green); }
@@ -157,10 +158,11 @@ body.simple #toasts { bottom: 24px; }
 .s-step.now .dot { background: linear-gradient(135deg, #4f8cff, #9b5cf6); color: #fff; }
 .s-step.warn .dot { background: var(--amber-bg); color: var(--amber); }
 .s-step .t { font-weight: 600; }
-.s-step .d { color: var(--muted); font-size: 12px; word-break: break-word; }
+.s-step .d { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 
-.s-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
-.s-stat { background: var(--bg); border-radius: 18px; padding: 18px; display: flex; gap: 14px; align-items: center; }
+.s-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.s-stat { background: var(--bg); border-radius: 18px; padding: 18px; display: grid; grid-template-columns: 44px minmax(0, 1fr);
+  column-gap: 14px; align-items: center; }
 .s-stat .n { font-size: 24px; font-weight: 700; }
 .s-stat .l { color: var(--muted); font-size: 13px; }
 .s-stat-ic { width: 44px; height: 44px; border-radius: 12px; flex: none; background: var(--bg2) center / 24px no-repeat; }

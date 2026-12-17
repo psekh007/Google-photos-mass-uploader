@@ -1035,6 +1035,9 @@ function renderSimple(d) {
     allDone ? "done" : (m.step === 3 ? "now" : "")));
   swapKids(stepsEl, st);
 
+  $("s-foot").textContent = d.platform === "darwin"
+    ? "Keep this Mac plugged in and the Terminal window open while photos are moving. You can close this browser tab at any time — your progress is always saved."
+    : "Keep this computer on and the Photo Mover window (Terminal/Ubuntu) open while photos are moving. You can close this browser tab at any time — your progress is always saved.";
   // stats
   const s = d.summary, pr = d.progress;
   const scannedAny = s.total_files > 0;
