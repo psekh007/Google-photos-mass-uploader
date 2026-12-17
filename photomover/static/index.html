@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photo Mover</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header>
+  <h1>Photo Mover</h1>
+  <span id="pill" class="pill">Starting…</span>
+  <nav id="nav">
+    <button data-screen="overview" class="active">Overview</button>
+    <button data-screen="sources">Sources</button>
+    <button data-screen="report">Pre-flight report</button>
+    <button data-screen="timeline">Timeline</button>
+    <button data-screen="settings">Settings</button>
+    <button data-screen="help">Help &amp; diagnostics</button>
+  </nav>
+  <span class="spacer"></span>
+  <span id="account" class="account">Google: not connected yet</span>
+  <button class="b" id="quit" title="Stop Photo Mover (progress is saved)">Quit</button>
+</header>
+
+<main>
+  <div id="banners"></div>
+
+  <!-- ============================================================ OVERVIEW -->
+  <section class="screen active" id="screen-overview">
+    <div class="source-line" id="source-line">No folders added yet.</div>
+
+    <div id="job-box">
+      <div class="big" id="big">—</div>
+      <div class="muted" id="big-sub"></div>
+      <div class="bar"><div id="bar"></div></div>
+      <div class="muted small mono" id="current"></div>
+    </div>
+
+    <div class="tiles">
+      <div class="tile"><div class="n" id="t-ready">—</div><div class="l">Ready to upload</div><div class="l" id="t-ready-b"></div></div>
+      <div class="tile"><div class="n" id="t-uploaded">—</div><div class="l">Uploaded</div><div class="l" id="t-uploaded-b"></div></div>
+      <div class="tile"><div class="n" id="t-dupes">—</div><div class="l">Duplicates skipped</div><div class="l" id="t-dupes-b"></div></div>
+      <div class="tile red"><div class="n" id="t-wont">—</div><div class="l">Won't upload</div><div class="l" id="t-wont-b"></div></div>
+    </div>
+
+    <div class="btns">
+      <button class="b primary" id="btn-scan">Scan drive</button>
+      <button class="b danger hidden" id="btn-stop">Stop</button>
+      <button class="b" id="btn-add">Add folders…</button>
+      <button class="b" id="btn-export">Export report</button>
+      <span class="muted small" id="btn-note"></span>
+    </div>
+
+    <h2>Won't upload <span class="muted small" id="wont-count"></span></h2>
+    <div id="reason-chips"></div>
+    <div class="list" id="wont-list"><div class="row muted">Nothing yet — scan a drive first.</div></div>
+    <div class="btns"><button class="b" id="btn-see-all">See all</button>
+      <button class="b" disabled title="Available in Milestone 4">Fix big videos</button></div>
+
+    <h2>Notes on files that will upload</h2>
+    <div class="list" id="flags-list"><div class="row muted">—</div></div>
+  </section>
+
+  <!-- ============================================================ SOURCES -->
+  <section class="screen" id="screen-sources">
+    <h2>Folders to upload</h2>
+    <p class="muted">Pick folders on your external drive (or the whole drive). Drives are recognized by their
+      Volume UUID, so renaming or re-plugging the drive is fine. Nothing on the drive is ever changed.</p>
+    <div class="btns">
+      <button class="b primary" id="btn-pick">Choose folders…</button>
+      <span class="muted">or type a path:</span>
+      <input type="text" id="path-input" placeholder="/Volumes/MyDrive/Photos">
+      <button class="b" id="btn-add-path">Add</button>
+    </div>
+    <div class="list" id="source-list"><div class="row muted">No folders yet.</div></div>
+
+    <div id="tree-box" class="hidden">
+      <h2>Subfolders of <span id="tree-title"></span></h2>
+      <p class="muted small">Untick folders you don't want uploaded. Click Save, then Scan again.</p>
+      <div class="tree" id="tree"></div>
+      <div class="btns"><button class="b primary" id="btn-save-excl">Save exclusions</button>
+        <span class="muted small" id="excl-note"></span></div>
+    </div>
+  </section>
+
+  <!-- ============================================================ REPORT -->
+  <section class="screen" id="screen-report">
+    <h2>Pre-flight report</h2>
+    <div id="report-totals"></div>
+    <div class="btns">
+      <select id="cat"></select>
+      <button class="b" id="btn-export2">Export CSV + HTML</button>
+      <span id="export-links" class="small"></span>
+    </div>
+    <div id="cat-info" class="muted small"></div>
+    <table class="t" id="file-table"><thead><tr><th>File</th><th class="num">Size</th><th>Date</th><th>Why / notes</th></tr></thead><tbody></tbody></table>
+    <div class="btns"><button class="b" id="prev">‹ Previous</button><button class="b" id="next">Next ›</button>
+      <span class="muted small" id="page-info"></span></div>
+  </section>
+
+  <!-- ============================================================ TIMELINE -->
+  <section class="screen" id="screen-timeline">
+    <h2>Event timeline</h2>
+    <div class="list" id="timeline"></div>
+  </section>
+
+  <!-- ============================================================ SETTINGS -->
+  <section class="screen" id="screen-settings">
+    <h2>Settings</h2>
+    <label class="opt"><input type="checkbox" id="set-hash-all">
+      <span><b>Fingerprint every file</b><br><span class="muted small">Off (recommended): only files that share a
+      size with another file are fingerprinted. That finds exactly the same duplicates while reading far less of
+      the drive.</span></span></label>
+    <label class="opt"><input type="checkbox" id="set-mtime">
+      <span><b>Use "date modified" when a file has no capture date</b><br><span class="muted small">Off: such files
+      are listed under "No capture date" so you can decide.</span></span></label>
+    <label class="opt"><span style="min-width:18px"></span>
+      <span><b>Minimum photo size (pixels)</b> <input type="number" id="set-mindim" min="0" max="10000" style="width:90px"><br>
+      <span class="muted small">Google Photos requires photos larger than 256 × 256. Set 0 to never skip small photos.</span></span></label>
+    <div class="btns"><button class="b primary" id="btn-save-settings">Save settings</button>
+      <span class="muted small" id="settings-note"></span></div>
+    <p class="muted small">Upload speed, bandwidth schedule, albums and notifications arrive in later milestones.</p>
+  </section>
+
+  <!-- ============================================================ HELP -->
+  <section class="screen" id="screen-help">
+    <h2>Check my setup</h2>
+    <p class="muted">Checks Python, packages, tools, disk space, the progress database, drive access and macOS
+      permissions — and says exactly how to fix anything that's wrong.</p>
+    <div class="btns"><button class="b primary" id="btn-doctor">Run checks</button></div>
+    <div class="list hidden" id="doctor-list"></div>
+
+    <h2>Self-test</h2>
+    <p class="muted">Creates a small set of fake photos on this Mac (not on your drive), runs the full scan on
+      them, and verifies every result — including that the files were not modified.</p>
+    <div class="btns"><button class="b" id="btn-selftest">Run self-test</button><span class="small" id="selftest-status"></span></div>
+    <pre class="log hidden" id="selftest-out"></pre>
+
+    <h2>Something not working?</h2>
+    <p class="muted">Create a diagnostics file and send it to whoever is helping you. It contains logs, settings and
+      file paths — never passwords, tokens or photo contents.</p>
+    <div class="btns"><button class="b" id="btn-diag">Create diagnostics file</button><span class="small" id="diag-link"></span></div>
+
+    <h2>Drive access permission (macOS)</h2>
+    <p class="muted">If Photo Mover says it can't read your drive: open <b>System Settings → Privacy &amp; Security →
+      Files and Folders</b>, find <b>Terminal</b>, and switch on <b>Removable Volumes</b>. If Terminal isn't listed,
+      add it under <b>Full Disk Access</b>. Then quit Terminal completely (⌘Q) and start Photo Mover again.</p>
+
+    <h2>Recent log</h2>
+    <div class="btns"><button class="b" id="btn-log">Refresh log</button><span class="muted small mono" id="log-file"></span></div>
+    <pre class="log" id="log"></pre>
+  </section>
+</main>
+
+<footer id="footer">
+  <span id="f-awake" class="off">Mac kept awake</span>
+  <span id="f-saved" class="on">Progress saved</span>
+  <span id="f-drive" class="off">Drive</span>
+  <span id="f-tools" class="off">Tools</span>
+  <span id="f-conn" class="on">Connected</span>
+  <span class="spacer"></span>
+  <span id="f-version" class="muted"></span>
+</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

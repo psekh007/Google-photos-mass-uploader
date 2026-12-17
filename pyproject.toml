@@ -1,0 +1,37 @@
+[project]
+name = "photomover"
+version = "0.1.0"
+description = "Reliably upload photos and videos from an external drive into Google Photos (macOS)."
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "pillow>=10.4",
+    "pillow-heif>=0.18",
+    "blake3>=0.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "httpx>=0.27",
+]
+
+[tool.uv]
+# Run straight from this folder; nothing to build or install on the user's Mac.
+package = false
+# Never build anything from source on the user's Mac: wheels only.
+no-build-package = ["pillow", "pillow-heif", "blake3", "pydantic-core"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "I"]
+ignore = ["E501", "B008"]
