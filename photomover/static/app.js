@@ -4,6 +4,7 @@
 const $ = (id) => document.getElementById(id);
 let STATE = null;
 let lastJobFinished = null;
+let planStamp = null;
 
 // ------------------------------------------------------------------ helpers
 function h(tag, attrs, ...kids) {
@@ -36,7 +37,10 @@ function hdur(s) {
   return Math.floor(hr / 24) + " d " + (hr % 24) + " h";
 }
 function toast(msg, ms = 5000) {
-  const t = h("div", { class: "toast" }, msg); document.body.append(t);
+  let box = document.getElementById("toasts");
+  if (!box) { box = h("div", { id: "toasts" }); document.body.append(box); }
+  const t = h("div", { class: "toast" }, msg); box.append(t);
+  while (box.children.length > 4) box.firstChild.remove();
   setTimeout(() => t.remove(), ms);
 }
 async function api(path, opts = {}) {
@@ -67,10 +71,12 @@ function show(name) {
   document.querySelectorAll("#nav button").forEach((b) => b.classList.toggle("active", b.dataset.screen === name));
   document.querySelectorAll("section.screen").forEach((s) => s.classList.toggle("active", s.id === "screen-" + name));
   if (name === "report") loadFiles(true);
-  if (name === "timeline") loadTimeline();
+  if (name === "timeline") { loadTimeline(); loadRuns(); }
   if (name === "settings") loadSettings();
   if (name === "help") loadLog();
   if (name === "sources") renderSources();
+  if (name === "setup") loadSetup();
+  if (name === "plan") loadPlan();
   location.hash = name;
 }
 
@@ -97,7 +103,10 @@ function setConn(ok) {
 
 const PILL_CLASS = { "Scanning": "busy", "Analyzing": "busy", "Checking duplicates": "busy", "Finishing scan": "busy",
   "Working": "busy", "Ready": "ok", "Waiting for drive": "warn", "Needs permission": "bad", "Scan incomplete": "warn",
-  "Not scanned": "", "Add folders": "" };
+  "Not scanned": "", "Add folders": "", "Uploading": "busy", "Preparing upload": "busy", "Pausing": "warn",
+  "Paused": "warn", "Daily limit": "warn", "Waiting for network": "warn", "Sign in again": "bad",
+  "Needs attention": "bad", "Waiting for disk space": "warn", "Stopping": "warn", "Verifying": "busy",
+  "Dry run": "busy", "Done": "ok", "Upload finished": "ok" };
 
 function render(d) {
   STATE = d;
@@ -121,6 +130,16 @@ function render(d) {
   if (job.last && !job.running && !job.last.ok && job.last.kind === "scan")
     banners.append(h("div", { class: "banner bad" }, job.last.message,
       h("div", { class: "small muted" }, "Open Help & diagnostics → Run checks if this keeps happening.")));
+  if (d.account && d.account.email && !d.account.domain_ok)
+    banners.append(h("div", { class: "banner bad" }, `You're signed in as ${d.account.email}, which is not a @${d.account.expected_domain} account. Sign out and sign in with the right account (Google account screen).`));
+  if (d.account && d.account.error && !d.account.signed_in && d.account.client)
+    banners.append(h("div", { class: "banner bad" }, "Google sign-in: " + d.account.error));
+  if (d.upload && d.upload.running && ["daily_limit", "waiting_network", "signed_out", "blocked", "waiting_space", "waiting_drive", "error"].includes(d.upload.phase))
+    banners.append(h("div", { class: "banner" + (["signed_out", "blocked", "error"].includes(d.upload.phase) ? " bad" : "") }, d.upload.message || d.status,
+      d.upload.phase === "signed_out" ? h("div", {}, h("button", { class: "b small", onclick: () => show("setup") }, "Sign in again")) : null));
+  if (d.pmset_pending && !(d.upload && d.upload.running))
+    banners.append(h("div", { class: "banner" }, "The Mac's disk-sleep setting is still changed from the last upload. ",
+      h("button", { class: "b small", onclick: (e) => guarded(e.target, restorePmset) }, "Put it back")));
   if (!d.tools.exiftool)
     banners.append(h("div", { class: "banner info" }, "Tip: install exiftool for full RAW/video support — ",
       h("span", { class: "mono" }, "brew install exiftool"), " (see Help & diagnostics)."));
@@ -128,7 +147,7 @@ function render(d) {
   // source line
   const conn = d.sources.filter((x) => x.connected);
   $("source-line").textContent = d.sources.length
-    ? d.sources.map((x) => x.path || `${x.volume_name_at_add}/${x.root_relpath} (not connected)`).join(",  ") + "  →  Google Photos (account set up in Milestone 2)"
+    ? d.sources.map((x) => x.path || `${x.volume_name_at_add}/${x.root_relpath} (not connected)`).join(",  ") + "  →  " + (d.account.email ? "Google Photos (" + d.account.email + ")" : "Google Photos (not signed in)")
     : "No folders added yet. Click “Add folders…” to choose folders on your external drive.";
 
   // job box
@@ -148,6 +167,8 @@ function render(d) {
       " · " + hdur(elapsed) + " elapsed" + eta + (job.cancelling ? " · stopping…" : "");
     $("bar").style.width = pct === null ? "100%" : (pct * 100).toFixed(1) + "%";
     $("current").textContent = p.current || "";
+  } else if (d.upload && d.upload.running || (d.progress && d.progress.uploaded_bytes > 0)) {
+    renderUploadBig(d);
   } else {
     $("big").textContent = s.total_files ? hb(s.ready.bytes) + " ready" : "—";
     $("big-sub").textContent = s.total_files
@@ -158,13 +179,15 @@ function render(d) {
     $("bar").style.width = tot ? (100 * done / tot).toFixed(1) + "%" : "0%";
     $("current").textContent = "";
   }
+  renderUploadControls(d);
   $("btn-scan").classList.toggle("hidden", job.running);
   $("btn-stop").classList.toggle("hidden", !job.running);
   $("btn-scan").disabled = !d.sources.length || !conn.length;
   $("btn-note").textContent = !d.sources.length ? "Add folders first." : (!conn.length ? "Connect the drive to scan." : "");
 
   // tiles
-  $("t-ready").textContent = hn(s.ready.count); $("t-ready-b").textContent = hb(s.ready.bytes);
+  const pr = d.progress || { remaining_files: s.ready.count, remaining_bytes: s.ready.bytes };
+  $("t-ready").textContent = hn(pr.remaining_files); $("t-ready-b").textContent = hb(pr.remaining_bytes);
   $("t-uploaded").textContent = hn(s.uploaded.count); $("t-uploaded-b").textContent = hb(s.uploaded.bytes);
   $("t-dupes").textContent = hn(s.duplicates.count); $("t-dupes-b").textContent = hb(s.duplicates.bytes) + " saved";
   $("t-wont").textContent = hn(s.wont_upload.count); $("t-wont-b").textContent = hb(s.wont_upload.bytes);
@@ -189,10 +212,23 @@ function render(d) {
   const allConn = d.sources.length && d.sources.every((x) => x.connected && x.readable);
   $("f-drive").className = !d.sources.length ? "off" : (allConn ? "on" : "warn");
   $("f-drive").textContent = !d.sources.length ? "No drive" : (allConn ? "Drive connected" : "Drive not ready");
+  const up = d.upload;
+  if (up && up.running) {
+    const mac = d.platform === "darwin";
+    $("f-awake").className = up.kept_awake ? "on" : (mac ? "warn" : "off");
+    $("f-awake").textContent = up.kept_awake ? "Mac kept awake" : (mac ? "Mac may sleep!" : "Keep-awake not available");
+  }
+  const netBad = up && up.running && up.phase === "waiting_network";
+  $("f-net").className = !up || !up.running ? "off" : (netBad ? "warn" : "on");
+  $("f-net").textContent = netBad ? "No internet – waiting" : (up && up.running ? "Internet OK" : "Internet");
+  $("account").textContent = d.account.email ? ("Google: " + d.account.email + (d.account.confirmed ? "" : " (not confirmed)")) : "Google: not signed in";
+  $("account").className = "account" + (d.account.email && !d.account.domain_ok ? " warntext" : "");
   $("f-tools").className = d.tools.exiftool ? "on" : "warn";
   $("f-tools").textContent = d.tools.exiftool ? "exiftool OK" : "exiftool missing";
 
   if (document.querySelector("#screen-sources.active") && !treeDirty) renderSourcesList();
+  if (document.querySelector("#screen-setup.active")) renderSetup(d.account);
+  if (job.last && !job.running && job.last.kind === "plan" && job.last.finished_at !== planStamp) { planStamp = job.last.finished_at; if (document.querySelector("#screen-plan.active")) loadPlan(); }
   refreshWontList();
 }
 
@@ -340,6 +376,9 @@ const CATS = [
   ["flag:date_from_folder", "Date from folder name"], ["flag:may_fail_type", "TIFF/BMP (may fail)"],
   ["flag:live_photo", "Live Photo pairs"], ["flag:has_sidecar", "Has sidecar"], ["flag:metadata_error", "Couldn't read details"],
   ["flag:changed_since_upload", "Changed after upload"], ["missing", "Missing from drive"],
+  ["status:failed", "Upload failed"], ["status:done", "Uploaded (not verified yet)"], ["status:verified", "Uploaded and verified"],
+  ["flag:date_fixed", "Date written into a copy"], ["flag:fixed_via_derivatives", "Uploaded as pieces / shrunk"],
+  ["flag:create_unconfirmed", "Possible duplicate in Google Photos"],
 ];
 for (const [v, l] of CATS) $("cat").append(h("option", { value: v }, l));
 let page = 0; const PAGE = 100;
@@ -393,20 +432,43 @@ async function loadTimeline() {
 }
 
 // ------------------------------------------------------------------ settings
+let SETTINGS = {};
 async function loadSettings() {
   try {
-    const d = await api("/api/settings");
-    $("set-hash-all").checked = !!d.settings.hash_all_files;
-    $("set-mtime").checked = !!d.settings.use_mtime_fallback;
-    $("set-mindim").value = d.settings.min_dimension;
+    const d = await api("/api/settings"); SETTINGS = d.settings;
+    document.querySelectorAll("[data-set]").forEach((el) => {
+      const v = d.settings[el.dataset.set];
+      if (el.type === "checkbox") el.checked = !!v; else el.value = v === null || v === undefined ? "" : v;
+    });
+    $("settings-note").textContent = "";
   } catch (e) { $("settings-note").textContent = e.message; }
 }
+function readSettings() {
+  const out = {};
+  document.querySelectorAll("[data-set]").forEach((el) => {
+    const k = el.dataset.set, def = SETTINGS[k];
+    let v = el.type === "checkbox" ? el.checked : el.value;
+    if (typeof def === "number") v = Number(v);
+    if (v !== def) out[k] = v;
+  });
+  return out;
+}
 $("btn-save-settings").onclick = (e) => guarded(e.target, async () => {
-  const d = await api("/api/settings", { body: { hash_all_files: $("set-hash-all").checked,
-    use_mtime_fallback: $("set-mtime").checked, min_dimension: Number($("set-mindim").value) } });
+  const body = readSettings();
+  if (!Object.keys(body).length) { $("settings-note").textContent = "No changes."; return; }
+  const d = await api("/api/settings", { body });
   const errs = Object.entries(d.errors || {});
-  $("settings-note").textContent = errs.length ? errs.map(([k, v]) => k + ": " + v).join("; ")
+  await loadSettings();
+  $("settings-note").textContent = errs.length ? "Not saved: " + errs.map(([k, v]) => k + " " + v).join("; ")
     : (d.changed.length ? "Saved." + (d.reclassified ? ` ${hn(d.reclassified)} file decision(s) updated.` : "") : "No changes.");
+  $("settings-note").className = "small " + (errs.length ? "errtext" : "muted");
+});
+$("btn-notify-test").onclick = (e) => guarded(e.target, async () => {
+  const d = await api("/api/notify/test", { body: {} });
+  const parts = [];
+  parts.push(d.mac ? "Mac notification sent" : "Mac notifications are off");
+  if (d.ntfy) parts.push("phone: " + d.ntfy); else parts.push("no phone topic set");
+  toast(parts.join(" · ") + ". (Save settings first if you just changed them.)", 9000);
 });
 
 // ------------------------------------------------------------------ help & diagnostics
@@ -442,6 +504,254 @@ $("btn-log").onclick = (e) => guarded(e.target, loadLog);
 async function loadLog() {
   try { const d = await api("/api/logs?lines=300"); $("log").textContent = d.lines.join("\n"); $("log-file").textContent = d.file;
     $("log").scrollTop = $("log").scrollHeight; } catch (e) { $("log").textContent = e.message; }
+}
+
+
+// ------------------------------------------------------------------ upload (overview)
+const STAGE = { preparing: "preparing", fixing_date: "writing date", splitting: "making piece", reading: "uploading",
+  uploading: "uploading", finalizing: "finishing", waiting: "waiting" };
+function renderUploadBig(d) {
+  const p = d.progress, up = d.upload;
+  $("big").textContent = (p.percent || 0).toFixed(1) + "%";
+  let sub = `${hb(p.uploaded_bytes)} of ${hb(p.total_bytes)} uploaded · ${hn(p.uploaded_files)} files done · ${hn(p.remaining_files)} to go`;
+  if (up && up.running) {
+    if (up.speed_bps > 0) sub += ` · ${hb(up.speed_bps)}/s`;
+    const eta = up.speed_bps > 0 ? p.remaining_bytes / up.speed_bps : null;
+    if (eta) sub += ` · about ${hdur(eta)} left at this speed`;
+  }
+  $("big-sub").textContent = sub;
+  $("bar").style.width = (p.percent || 0).toFixed(2) + "%";
+  $("current").textContent = "";
+}
+function renderUploadControls(d) {
+  const up = d.upload, running = !!(up && up.running), paused = running && ["paused", "pausing"].includes(up.phase);
+  const busy = d.job.running;
+  $("btn-upload").classList.toggle("hidden", running);
+  $("btn-upload").disabled = busy || !(d.account.signed_in && d.account.confirmed);
+  $("btn-upload").title = !d.account.signed_in ? "Sign in on the Google account screen first" : (!d.account.confirmed ? "Confirm the account first" : "");
+  const nothingLeft = d.progress && d.progress.done;
+  $("btn-upload").textContent = nothingLeft ? "Nothing left to upload" : (d.progress && d.progress.uploaded_files ? "Continue upload" : "Start upload");
+  if (nothingLeft) $("btn-upload").disabled = true;
+  $("btn-pause").classList.toggle("hidden", !running || paused);
+  $("btn-resume").classList.toggle("hidden", !paused);
+  $("btn-upstop").classList.toggle("hidden", !running);
+  $("speed-sel").classList.toggle("hidden", !running);
+  $("btn-verify").classList.toggle("hidden", running);
+  $("btn-verify").disabled = busy || !d.account.confirmed || !(d.verify && (d.verify.done_unverified || d.verify.verified));
+  if (running && document.activeElement !== $("speed-sel")) {
+    const lim = up.limit_bps ? String(Math.round(up.limit_bps / 1e6)) : "0";
+    if ([...$("speed-sel").options].some((o) => o.value === lim)) $("speed-sel").value = lim;
+  }
+  // upload box
+  const box = $("upload-box"); box.classList.toggle("hidden", !running);
+  if (running) {
+    let msg = up.message || "";
+    if (up.phase === "daily_limit" && up.resume_at) msg += " Resumes about " + new Date(up.resume_at).toLocaleString() + ".";
+    $("up-msg").textContent = [msg, `${up.concurrency} at once` + (up.auto ? " (auto)" : ""),
+      up.pending_creates ? `${hn(up.pending_creates)} waiting to be added to albums` : ""].filter(Boolean).join(" · ");
+    const el = $("inflight"); clear(el);
+    if (!up.inflight.length) el.append(h("div", { class: "row muted small" }, paused ? "Paused." : "Waiting for the next file…"));
+    for (const f of up.inflight.slice(0, 8)) {
+      const pct = f.size ? Math.min(100, 100 * f.sent / f.size) : 0;
+      el.append(h("div", { class: "row" }, h("div", { class: "grow" }, h("div", { class: "mono" }, f.path || f.name),
+        h("div", { class: "bar mini" }, h("div", { style: "width:" + pct.toFixed(1) + "%" }))),
+        h("div", { class: "right small" }, (STAGE[f.stage] || f.stage || "") + " · " + hb(f.sent) + " / " + hb(f.size))));
+    }
+    const q = up.quota;
+    $("up-quota").textContent = q ? `Google requests today: ${hn(q.used)} of ${hn(q.limit)} (resets ${new Date(q.resets_at).toLocaleString()})` : "";
+  }
+  // verify banner
+  const vb = $("verify-banner"), v = d.verify;
+  vb.classList.toggle("hidden", running || !v || v.state === "empty");
+  if (!running && v && v.state !== "empty") {
+    clear(vb);
+    vb.className = "banner " + (v.state === "green" ? "good" : v.state === "red" ? "bad" : "info");
+    vb.append(h("b", {}, v.state === "green" ? "✓ " : v.state === "red" ? "✕ " : "• "), v.message);
+    if (v.failed) {
+      const reasons = Object.entries(v.failed_by_reason || {}).map(([k, n]) => `${(d.reasons[k] && d.reasons[k].label) || k}: ${hn(n)}`).join(" · ");
+      vb.append(h("div", { class: "small" }, reasons),
+        h("div", { class: "btns" }, h("button", { class: "b", onclick: (e) => guarded(e.target, retryFailed) }, "Retry these"),
+          h("button", { class: "b", onclick: () => { $("cat").value = "status:failed"; show("report"); } }, "See the list")));
+    }
+  }
+}
+async function startUpload() {
+  const a = STATE && STATE.account;
+  if (!a || !a.confirmed) { toast("Sign in and confirm the Google account first.", 8000); show("setup"); return; }
+  const r = await api("/api/upload/start", { body: {} });
+  toast(r.note || ("Uploading to " + a.email + ". You can close this tab; the upload keeps going while the Terminal window is open."), 9000);
+  show("overview");
+}
+$("btn-upload").onclick = (e) => guarded(e.target, startUpload);
+$("btn-pause").onclick = (e) => guarded(e.target, async () => { await api("/api/upload/pause", { body: {} }); toast("Pausing: files in progress finish their current piece first."); });
+$("btn-resume").onclick = (e) => guarded(e.target, async () => { await api("/api/upload/resume", { body: {} }); });
+$("btn-upstop").onclick = (e) => guarded(e.target, async () => {
+  if (!confirm("Stop the upload? Everything uploaded so far is kept, and Continue picks up where it stopped.")) return;
+  toast("Stopping safely… this can take up to a minute.", 8000);
+  await api("/api/upload/stop", { body: {} });
+});
+$("speed-sel").onchange = (e) => guarded(null, async () => {
+  const d = await api("/api/upload/speed", { body: { bandwidth_limit_mbps: Number(e.target.value) } });
+  toast(Number(e.target.value) ? "Speed limited to " + e.target.value + " MB/s (night full-speed setting still applies)." : "Full speed.");
+  if (d.errors && Object.keys(d.errors).length) toast(JSON.stringify(d.errors), 8000);
+});
+$("btn-verify").onclick = (e) => guarded(e.target, async () => {
+  await api("/api/verify", { body: {} });
+  toast("Checking every uploaded item with Google Photos… (uses about 1 Google request per 50 files)", 8000);
+});
+async function retryFailed() {
+  const r = await api("/api/retry", { body: {} });
+  toast(hn(r.queued) + " file(s) will be tried again. Click Continue upload.", 8000);
+}
+async function restorePmset() {
+  const r = await api("/api/pmset/restore", { body: {} });
+  toast(r.ok ? "Disk-sleep setting restored." : "Couldn't restore: " + r.error, 9000);
+}
+$("btn-fixvid").onclick = async () => {
+  $("fixvid-box").classList.toggle("hidden");
+  try { const d = await api("/api/settings"); document.querySelectorAll("input[name=fixvid]").forEach((r) => { r.checked = r.value === d.settings.big_video_action; }); } catch (e) { /* ignore */ }
+};
+$("btn-fixvid-save").onclick = (e) => guarded(e.target, async () => {
+  const sel = document.querySelector("input[name=fixvid]:checked"); if (!sel) return;
+  const d = await api("/api/fix/videos", { body: { action: sel.value } });
+  const t = d.tools || {};
+  let note = sel.value === "skip" ? "Big videos will be skipped." : `${hn(d.videos)} video(s) will be ${sel.value === "split" ? "split" : "shrunk"} during the upload.`;
+  if (sel.value !== "skip" && t.ffmpeg === false) note += " ffmpeg is missing — install it first: brew install ffmpeg";
+  $("fixvid-note").textContent = note;
+});
+
+// ------------------------------------------------------------------ Google account (setup)
+async function loadSetup() {
+  try { renderSetup(await api("/api/auth")); } catch (e) { toast(e.message, 8000); }
+}
+function statusRow(ok, title, detail) {
+  return h("div", { class: "check " + (ok === true ? "ok" : ok === false ? "fail" : "warn") },
+    h("span", { class: "icon" }, ok === true ? "✓" : ok === false ? "✕" : "!"), h("div", {}, h("b", {}, title), detail ? h("div", { class: "small muted" }, detail) : null));
+}
+let lastSetupKey = null;
+function renderSetup(a) {
+  if (!a) return;
+  const key = JSON.stringify(a); if (key === lastSetupKey) return; lastSetupKey = key;
+  const cs = $("client-status"); clear(cs);
+  cs.append(a.client ? statusRow(true, "Client file installed", "Client " + (a.client_hint || ""))
+    : statusRow(false, "No client file yet", a.client_error || "Choose the JSON file you downloaded from Google Cloud."));
+  const ss = $("signin-status"); clear(ss);
+  if (a.signed_in) {
+    ss.append(statusRow(a.domain_ok ? true : null, "Signed in as " + a.email, a.domain_ok ? "Sign-in is saved in the Mac's Keychain." :
+      `This is not a @${a.expected_domain} account. Sign out and use the right one.`));
+    if (a.missing_scopes.length) ss.append(statusRow(false, "Missing permissions", "Sign in again and tick every box Google shows."));
+    if (!a.drive_scope) ss.append(statusRow(null, "Storage check not allowed", "Optional: allows Photo Mover to check free Google storage."));
+  } else ss.append(statusRow(false, "Not signed in", a.error || (a.client ? "Click Sign in with Google." : "Install the client file first.")));
+  ss.append(h("div", { class: "row small muted" }, "Keychain: " + (a.keychain || "unknown")));
+  $("btn-signin").disabled = !a.client;
+  $("btn-signin").textContent = a.signed_in ? "Sign in again…" : "Sign in with Google…";
+  $("btn-signout").classList.toggle("hidden", !a.signed_in);
+  $("confirm-label").classList.toggle("hidden", !a.signed_in || a.confirmed);
+  $("confirm-email").textContent = a.email || "";
+  $("btn-confirm").classList.toggle("hidden", !a.signed_in || a.confirmed);
+  $("btn-confirm").disabled = !$("confirm-check").checked;
+  $("confirm-text").textContent = !a.signed_in ? "Sign in first." : a.confirmed
+    ? "✓ Confirmed: photos will be uploaded to " + a.email + "."
+    : "Photos will be uploaded to the Google Photos of the account below. Check it is the right one — this can't be undone later without deleting photos by hand.";
+}
+$("confirm-check").onchange = () => { $("btn-confirm").disabled = !$("confirm-check").checked; };
+$("btn-client-save").onclick = (e) => guarded(e.target, async () => {
+  const f = $("client-file").files[0]; if (!f) { toast("Choose the file first."); return; }
+  const text = await f.text();
+  await api("/api/auth/client", { body: { json: text } });
+  toast("Client file saved. Now sign in."); lastSetupKey = null; loadSetup();
+});
+let signinPoll = null;
+$("btn-signin").onclick = (e) => guarded(e.target, async () => {
+  const r = await api("/api/auth/start", { body: {} });
+  const w = window.open(r.url, "_blank");
+  if (!w) { $("signin-note").textContent = ""; $("signin-note").append("Pop-up blocked: ", h("a", { href: r.url, target: "_blank" }, "open the Google sign-in page")); }
+  else $("signin-note").textContent = "Finish signing in in the new tab, then come back here.";
+  clearInterval(signinPoll);
+  let n = 0;
+  signinPoll = setInterval(async () => {
+    n++; if (n > 200) clearInterval(signinPoll);
+    try { const a = await api("/api/auth"); renderSetup(a); if (a.signed_in && a.email) { clearInterval(signinPoll); $("signin-note").textContent = ""; } } catch (err) { /* keep waiting */ }
+  }, 3000);
+});
+$("btn-signout").onclick = (e) => guarded(e.target, async () => {
+  if (!confirm("Sign out of Google? Upload progress is kept. You'll need to sign in again to continue.")) return;
+  await api("/api/auth/signout", { body: {} }); lastSetupKey = null; loadSetup();
+});
+$("btn-confirm").onclick = (e) => guarded(e.target, async () => {
+  const email = $("confirm-email").textContent;
+  await api("/api/auth/confirm", { body: { email } });
+  toast("Confirmed. Next: Plan & checklist."); lastSetupKey = null; loadSetup();
+});
+$("btn-conntest").onclick = (e) => guarded(e.target, async () => {
+  const el = $("conntest"); clear(el); el.classList.remove("hidden"); el.append(h("div", { class: "row muted" }, "Testing…"));
+  const r = await api("/api/auth/test", { body: {} }); clear(el);
+  for (const s of r.steps) el.append(statusRow(s.ok, s.name, s.detail));
+});
+
+// ------------------------------------------------------------------ plan & checklist
+async function loadPlan() {
+  try {
+    const [p, al] = await Promise.all([api("/api/plan"), api("/api/albums?limit=500")]);
+    renderPlan(p.plan); renderAlbums(al.albums);
+  } catch (e) { toast(e.message, 8000); }
+  loadChecklist();
+  try { const s = await api("/api/settings"); $("set-pmset-quick").checked = !!s.settings.pmset_disksleep; } catch (e) { /* ignore */ }
+  $("btn-pmset-restore").classList.toggle("hidden", !(STATE && STATE.pmset_pending));
+}
+function renderPlan(p) {
+  const el = $("plan-out"); clear(el);
+  if (!p) { el.append("No dry run yet."); return; }
+  const e = p.estimate, st = p.storage || {}, sp = p.speed;
+  const t = h("table", { class: "t" });
+  const row = (l, v, cls) => t.append(h("tr", {}, h("td", {}, l), h("td", { class: cls || "" }, v)));
+  row("To upload", `${hn(e.files)} files (${hn(e.items)} items in Google Photos), ${hb(e.bytes)}`);
+  row("Albums", p.albums.mode === "flat" ? "No albums (setting)" : `${hn(p.albums.count)} albums` + (p.albums.split.length ? ` · ${p.albums.split.length} folder(s) too big for one album, split into parts` : ""));
+  row("Google requests", `${hn(e.requests.total)} in total (uploads ${hn(e.requests.uploads)}, album adds ${hn(e.requests.batch_create)}, new albums ${hn(e.requests.albums)}, verify ${hn(e.requests.verify)})`);
+  row("Daily limit", `${hn(e.requests.daily_limit)} requests per day → ${e.quota_days <= 1 ? "fits in one day" : "about " + Math.ceil(e.quota_days) + " days"} of Google's limit`);
+  row("Upload speed", sp && sp.bytes_per_s ? `${hb(sp.bytes_per_s)}/s (tested ${new Date(sp.at).toLocaleString()})` : (p.speed_error ? "Speed test failed: " + p.speed_error : "Not tested"));
+  row("Estimated time", e.estimated_seconds !== null && e.estimated_seconds !== undefined ? (e.estimated_seconds < 60 ? "under a minute" : "about " + hdur(e.estimated_seconds)) + (e.quota_days > 1 ? " (limited by Google's daily request limit; it continues automatically each day)" : "") : "Unknown until the speed test runs");
+  row("Google storage", st.message || "—", st.state === "short" ? "errtext" : st.state === "tight" ? "warntext" : "");
+  el.append(t, h("div", { class: "small muted" }, "Dry run from " + new Date(p.generated_at).toLocaleString()));
+}
+function renderAlbums(list) {
+  const el = $("album-list"); clear(el);
+  $("album-count").textContent = list.length ? `(${hn(list.length)}${list.length >= 500 ? "+" : ""})` : "";
+  if (!list.length) { el.append(h("div", { class: "row muted" }, "No albums planned yet. Run a dry run.")); return; }
+  for (const a of list) el.append(h("div", { class: "row" }, h("div", { class: "grow" }, a.title),
+    h("div", { class: "right small" }, `${hn(a.uploaded)} / ${hn(a.planned_count)}` + (a.created ? " · created" : ""))));
+}
+async function loadChecklist() {
+  const el = $("checklist"); clear(el); el.append(h("div", { class: "row muted" }, "Checking…"));
+  try {
+    const d = await api("/api/checklist"); clear(el);
+    for (const i of d.items) el.append(statusRow(i.state === "ok" ? true : i.state === "fail" ? false : null, i.label, i.detail));
+  } catch (e) { clear(el); el.append(h("div", { class: "row" }, e.message)); }
+}
+$("btn-plan").onclick = (e) => guarded(e.target, async () => {
+  await api("/api/plan", { body: { speed_test: $("plan-speed").checked } });
+  toast("Dry run started (about 10–60 seconds)."); $("plan-out").textContent = "Working…";
+});
+$("btn-checklist").onclick = (e) => guarded(e.target, loadChecklist);
+$("set-pmset-quick").onchange = (e) => guarded(null, async () => {
+  const d = await api("/api/settings", { body: { pmset_disksleep: e.target.checked } });
+  if (d.errors && d.errors.pmset_disksleep) toast(d.errors.pmset_disksleep, 8000);
+});
+$("btn-upload2").onclick = (e) => guarded(e.target, startUpload);
+$("btn-pmset-restore").onclick = (e) => guarded(e.target, restorePmset);
+
+// ------------------------------------------------------------------ run history
+async function loadRuns() {
+  const tb = document.querySelector("#runs tbody"); clear(tb);
+  try {
+    const d = await api("/api/runs?limit=50");
+    if (!d.runs.length) tb.append(h("tr", {}, h("td", { colspan: 5, class: "muted" }, "No runs yet.")));
+    const MODE = { upload: "Upload", dry_run: "Dry run", verify: "Verify" };
+    for (const r of d.runs) tb.append(h("tr", {}, h("td", {}, (r.started_at || "").replace("T", " ").slice(0, 16)),
+      h("td", {}, MODE[r.mode] || r.mode || ""), h("td", {}, (r.stop_reason || (r.ended_at ? "" : "running")) + (r.summary ? " — " + r.summary : "")),
+      h("td", { class: "num" }, r.mode === "upload" ? hn(r.files_done) + (r.files_failed ? ` (${hn(r.files_failed)} failed)` : "") : ""),
+      h("td", { class: "num" }, r.mode === "upload" ? hb(r.bytes_uploaded) : "")));
+  } catch (e) { tb.append(h("tr", {}, h("td", { colspan: 5 }, e.message))); }
 }
 
 // ------------------------------------------------------------------ start

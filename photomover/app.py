@@ -25,9 +25,14 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import config, doctor, logsetup, mac, media, reports, scanner
+from . import checklist, config, doctor, fixers, logsetup, mac, media, planner, reports, scanner, verify
+from .auth import AuthError, AuthManager, save_client_config
 from .db import FLAGS, REASONS, Database
 from .jobs import JobBusy, JobManager
+from .notify import Notifier
+from .photos_api import ApiError, PhotosClient
+from .quota import QuotaCounter
+from .uploader import Uploader, progress_numbers
 
 log = logging.getLogger("photomover.app")
 
@@ -50,11 +55,65 @@ class AppState:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _sources_refresh: threading.Lock = field(default_factory=threading.Lock)
     stopping: threading.Event = field(default_factory=threading.Event)
+    auth: Any = None
+    notifier: Any = None
+    uploader: Any = None
+    _client: Any = None
+    _auth_cache: tuple[float, dict[str, Any]] | None = None
+    _extra_cache: tuple[float, dict[str, Any]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.auth is None:
+            self.auth = AuthManager(self.db)
+        if self.notifier is None:
+            self.notifier = Notifier(self.db)
 
     def invalidate(self) -> None:
         with self._lock:
             self._summary_cache = None
             self._sources_cache = None
+            self._auth_cache = None
+            self._extra_cache = None
+
+    @property
+    def uploading(self) -> bool:
+        return self.uploader is not None and self.uploader.running
+
+    def busy_reason(self) -> str | None:
+        if self.jobs.running:
+            return f"Wait for the current task ({self.jobs.kind}) to finish, or stop it."
+        if self.uploading:
+            return "Stop the upload first."
+        return None
+
+    def client(self) -> PhotosClient:
+        with self._lock:
+            if self._client is None:
+                self._client = PhotosClient(self.auth.token_provider(), QuotaCounter(self.db))
+            return self._client
+
+    def account(self) -> dict[str, Any]:
+        with self._lock:
+            c = self._auth_cache
+            if c and time.time() - c[0] < 10:
+                return c[1]
+        a = self.auth.status()
+        with self._lock:
+            self._auth_cache = (time.time(), a)
+        return a
+
+    def extra(self) -> dict[str, Any]:
+        """Upload progress + verify summary (cached like the summary)."""
+        ttl = 3.0 if (self.uploading or self.jobs.running) else 20.0
+        with self._lock:
+            c = self._extra_cache
+            if c and time.time() - c[0] < ttl:
+                return c[1]
+        e = {"progress": progress_numbers(self.db), "verify": verify.final_summary(self.db),
+             "quota": QuotaCounter(self.db).snapshot()}
+        with self._lock:
+            self._extra_cache = (time.time(), e)
+        return e
 
     def summary(self) -> dict[str, Any]:
         ttl = 4.0 if self.jobs.running else 30.0
@@ -93,12 +152,21 @@ class AppState:
         return self._tools_cache
 
 
+UPLOAD_PILL = {"preparing": "Preparing upload", "uploading": "Uploading", "pausing": "Pausing",
+               "paused": "Paused", "waiting_drive": "Waiting for drive", "daily_limit": "Daily limit",
+               "waiting_network": "Waiting for network", "signed_out": "Sign in again", "blocked": "Needs attention",
+               "waiting_space": "Waiting for disk space", "retrying": "Uploading", "stopping": "Stopping",
+               "error": "Needs attention"}
+
+
 def status_pill(st: AppState, summary: dict[str, Any], sources: list[dict[str, Any]]) -> str:
     j = st.jobs.snapshot()
+    if st.uploading:
+        return UPLOAD_PILL.get(st.uploader.phase, "Uploading")
     if j["running"]:
         phase = j["progress"]["phase"]
         return {"scan": "Scanning", "analyze": "Analyzing", "hash": "Checking duplicates",
-                "finalize": "Finishing scan"}.get(phase, "Working")
+                "finalize": "Finishing scan", "verify": "Verifying", "plan": "Dry run"}.get(phase, "Working")
     if not sources:
         return "Add folders"
     if any(not s["connected"] for s in sources):
@@ -109,6 +177,11 @@ def status_pill(st: AppState, summary: dict[str, Any], sources: list[dict[str, A
         return "Scan incomplete"
     if summary["total_files"] == 0:
         return "Not scanned"
+    v = st.extra()["verify"]
+    if v["state"] == "green":
+        return "Done"
+    if st.uploader is not None and st.uploader.phase == "done":
+        return "Upload finished"
     return "Ready"
 
 
@@ -128,7 +201,10 @@ def build_state(st: AppState) -> dict[str, Any]:
         "platform": sys.platform,
         "reasons": REASONS,
         "flags": FLAGS,
-        "account": None,  # Milestone 2
+        "account": st.account(),
+        "upload": st.uploader.snapshot() if st.uploader is not None else None,
+        "pmset_pending": bool(st.db.get_kv("pmset_previous")),
+        **st.extra(),
     }
 
 
@@ -141,6 +217,8 @@ def create_app(st: AppState) -> FastAPI:
         host = (request.headers.get("host") or "").split(":")[0]
         if host not in ("127.0.0.1", "localhost", "testserver"):
             return JSONResponse({"error": "forbidden host"}, status_code=403)
+        if request.url.path == "/oauth/callback":
+            return await call_next(request)  # protected by the single-use OAuth state instead
         tok = request.query_params.get("t") or request.cookies.get(COOKIE) or request.headers.get("x-pm-token")
         if not tok or not secrets.compare_digest(tok, st.token):
             if request.url.path in ("/", "/index.html"):
@@ -217,8 +295,8 @@ def create_app(st: AppState) -> FastAPI:
 
     @app.post("/api/sources/{sid}/remove")
     async def api_remove(sid: int) -> dict[str, Any]:
-        if st.jobs.running:
-            raise HTTPException(409, "Stop the current scan first.")
+        if st.busy_reason():
+            raise HTTPException(409, st.busy_reason())
         await run_in_threadpool(scanner.remove_source, st.db, sid)
         st.invalidate()
         return {"ok": True}
@@ -233,8 +311,8 @@ def create_app(st: AppState) -> FastAPI:
 
     @app.post("/api/sources/{sid}/exclusions")
     async def api_exclusions(sid: int, body: dict[str, Any]) -> dict[str, Any]:
-        if st.jobs.running:
-            raise HTTPException(409, "Stop the current scan first.")
+        if st.busy_reason():
+            raise HTTPException(409, st.busy_reason())
         rel = body.get("exclusions") or []
         if not isinstance(rel, list):
             raise HTTPException(400, "exclusions must be a list")
@@ -249,10 +327,14 @@ def create_app(st: AppState) -> FastAPI:
         st.invalidate()
         if _outcome["kind"] == "scan":
             mac.notify("Photo Mover", _outcome["message"][:200])
+        if _outcome["kind"] == "verify" and _outcome.get("result"):
+            st.notifier("verify", "Photo Mover: verification finished", _outcome["result"].get("message", ""))
 
     @app.post("/api/scan")
     async def api_scan(body: dict[str, Any] | None = None) -> dict[str, Any]:
         ids = (body or {}).get("source_ids")
+        if st.uploading:
+            raise HTTPException(409, "Stop the upload before scanning (scanning reads the same drive).")
 
         def job(cancel: threading.Event, progress: scanner.Progress) -> Any:
             return scanner.run_pipeline(st.db, ids, cancel, progress)
@@ -361,34 +443,250 @@ def create_app(st: AppState) -> FastAPI:
     def _apply_settings(body: dict[str, Any]) -> dict[str, Any]:
         errors: dict[str, str] = {}
         before = st.db.get_settings()
+        locked_while_uploading = {"album_mode", "work_dir", "min_dimension", "use_mtime_fallback", "hash_all_files"}
         for k, v in body.items():
-            if k not in config.DEFAULT_SETTINGS:
-                errors[k] = "unknown setting"
+            err, v = validate_setting(k, v)
+            if err:
+                errors[k] = err
                 continue
-            default = config.DEFAULT_SETTINGS[k]
-            if isinstance(default, bool) and not isinstance(v, bool):
-                errors[k] = "must be true/false"
+            if st.uploading and k in locked_while_uploading and v != before.get(k):
+                errors[k] = "can't change while uploading (stop first)"
                 continue
-            if isinstance(default, int) and not isinstance(default, bool):
-                try:
-                    v = int(v)
-                except (TypeError, ValueError):
-                    errors[k] = "must be a number"
-                    continue
-                if v < 0 or v > 10000:
-                    errors[k] = "out of range"
-                    continue
             st.db.set_setting(k, v)
         after = st.db.get_settings()
         changed = sorted(k for k in after if after[k] != before.get(k))
         result: dict[str, Any] = {"settings": after, "errors": errors, "changed": changed, "reclassified": 0}
         if changed:
-            st.db.event("settings_changed", "Changed: " + ", ".join(f"{k}={after[k]}" for k in changed))
-        if {"min_dimension", "use_mtime_fallback"} & set(changed):
+            st.db.event("settings_changed", "Changed: " + ", ".join(f"{k}={after[k]}" for k in changed
+                                                                   if k != "ntfy_topic"))
+        if config.PREFLIGHT_SETTINGS & set(changed):
             # Re-decide from what's already in the ledger: no need to re-read the drive.
             result["reclassified"] = scanner.reclassify(st.db)["changed"]
+        if st.uploader is not None:
+            st.uploader.settings = after
+            if not after.get("concurrency_auto", True):
+                st.uploader.concurrency = int(after.get("concurrency") or 3)
+            st.uploader._update_rate()
         st.invalidate()
         return result
+
+    # ---------------------------------------------------------------- Google account
+    @app.get("/api/auth")
+    async def api_auth() -> dict[str, Any]:
+        st._auth_cache = None
+        return await run_in_threadpool(st.account)
+
+    @app.post("/api/auth/client")
+    async def api_auth_client(body: dict[str, Any]) -> dict[str, Any]:
+        text = str(body.get("json") or "")
+        if len(text) > 100_000:
+            raise HTTPException(400, "That file is too big to be a Google client file.")
+        try:
+            await run_in_threadpool(save_client_config, text)
+        except AuthError as e:
+            raise HTTPException(400, str(e)) from e
+        st.db.event("client_saved", "Google OAuth client file saved")
+        st.invalidate()
+        return {"ok": True}
+
+    @app.post("/api/auth/start")
+    async def api_auth_start() -> dict[str, Any]:
+        if st.uploading:
+            raise HTTPException(409, "Stop the upload before signing in again.")
+        try:
+            url = await run_in_threadpool(st.auth.begin, f"http://127.0.0.1:{st.port}/oauth/callback")
+        except AuthError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"url": url}
+
+    @app.get("/oauth/callback")
+    async def oauth_callback(state: str = "", code: str | None = None, error: str | None = None) -> Response:
+        try:
+            email = await run_in_threadpool(st.auth.complete, state, code, error)
+            msg, ok = f"Signed in as {email}. Go back to the Photo Mover tab to confirm the account.", True
+        except AuthError as e:
+            msg, ok = f"Sign-in didn't work: {e}", False
+        st.invalidate()
+        import html as _html
+        color = "#1a7f37" if ok else "#c62828"
+        return HTMLResponse(
+            "<!doctype html><meta charset='utf-8'><title>Photo Mover</title><body style='font:16px "
+            "-apple-system,system-ui,sans-serif;padding:48px;max-width:640px'><h2>Photo Mover</h2>"
+            f"<p style='color:{color}'>{_html.escape(msg)}</p><p>You can close this tab.</p>"
+            "<script>setTimeout(()=>window.close(),4000)</script></body>")
+
+    @app.post("/api/auth/confirm")
+    async def api_auth_confirm(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            await run_in_threadpool(st.auth.confirm, str(body.get("email") or ""))
+        except AuthError as e:
+            raise HTTPException(400, str(e)) from e
+        st.invalidate()
+        return {"ok": True}
+
+    @app.post("/api/auth/signout")
+    async def api_auth_signout() -> dict[str, Any]:
+        if st.uploading:
+            raise HTTPException(409, "Stop the upload first.")
+        await run_in_threadpool(st.auth.sign_out)
+        st.invalidate()
+        return {"ok": True}
+
+    @app.post("/api/auth/test")
+    async def api_auth_test() -> dict[str, Any]:
+        return await run_in_threadpool(connection_test, st)
+
+    # ---------------------------------------------------------------- plan / dry run
+    @app.post("/api/plan")
+    async def api_plan(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        if st.uploading:
+            raise HTTPException(409, "The upload is running; its live estimate is on the Overview.")
+        speed = bool((body or {}).get("speed_test", True))
+        online = st.account().get("signed_in")
+
+        def job(cancel: threading.Event, progress: scanner.Progress) -> Any:
+            progress.set(phase="plan", message="Planning albums, checking storage and Wi-Fi speed")
+            return planner.dry_run(st.db, st.client() if online else None, run_speed_test=speed and bool(online))
+
+        try:
+            st.jobs.start("plan", job, _done)
+        except JobBusy as e:
+            raise HTTPException(409, str(e)) from e
+        return {"ok": True}
+
+    @app.get("/api/plan")
+    async def api_plan_get() -> dict[str, Any]:
+        plan = await run_in_threadpool(st.db.get_kv, "last_plan")
+        return {"plan": plan}
+
+    @app.get("/api/albums")
+    async def api_albums(limit: int = 500) -> dict[str, Any]:
+        return {"albums": await run_in_threadpool(planner.album_list, st.db, max(1, min(limit, 20000)))}
+
+    @app.get("/api/checklist")
+    async def api_checklist() -> dict[str, Any]:
+        def build() -> list[dict[str, Any]]:
+            online = st.account().get("signed_in")
+            return checklist.build(st.db, st.auth, st.sources(), st.client() if online else None,
+                                   QuotaCounter(st.db))
+        return {"items": await run_in_threadpool(build)}
+
+    # ---------------------------------------------------------------- upload controls
+    @app.post("/api/upload/start")
+    async def api_upload_start() -> dict[str, Any]:
+        if st.jobs.running:
+            raise HTTPException(409, f"Wait for the current task ({st.jobs.kind}) to finish.")
+        if st.uploading:
+            return {"ok": True, "already": True}
+        ok, why = await run_in_threadpool(st.auth.ready_to_upload)
+        if not ok:
+            raise HTTPException(400, why)
+        if not st.sources():
+            raise HTTPException(400, "Add folders and scan them first.")
+        return await run_in_threadpool(_start_upload)
+
+    def _start_upload() -> dict[str, Any]:
+        settings = st.db.get_settings()
+        note = ""
+        if settings.get("pmset_disksleep") and mac.IS_MAC:
+            okp, err = checklist.apply_pmset(st.db)
+            if not okp:
+                note = f"Disk-sleep setting not changed ({err}); caffeinate still keeps disks awake."
+
+        def finished(reason: str) -> None:
+            st.invalidate()
+            if st.db.get_kv("pmset_previous"):
+                checklist.restore_pmset(st.db)
+
+        st.uploader = Uploader(st.db, st.client(), st.auth, notify=st.notifier, account=st.auth.email,
+                               on_done=finished)
+        st.uploader.start()
+        st.invalidate()
+        return {"ok": True, "note": note}
+
+    @app.post("/api/upload/pause")
+    async def api_upload_pause() -> dict[str, Any]:
+        if not st.uploading:
+            raise HTTPException(409, "No upload is running.")
+        st.uploader.pause()
+        return {"ok": True}
+
+    @app.post("/api/upload/resume")
+    async def api_upload_resume() -> dict[str, Any]:
+        if not st.uploading:
+            return await api_upload_start()
+        st.uploader.resume()
+        return {"ok": True}
+
+    @app.post("/api/upload/stop")
+    async def api_upload_stop() -> dict[str, Any]:
+        if not st.uploading:
+            return {"ok": True}
+        await run_in_threadpool(st.uploader.stop)
+        return {"ok": True}
+
+    @app.post("/api/upload/speed")
+    async def api_upload_speed(body: dict[str, Any]) -> dict[str, Any]:
+        upd: dict[str, Any] = {}
+        for k in ("bandwidth_limit_mbps", "concurrency", "concurrency_auto"):
+            if k in body:
+                upd[k] = body[k]
+        return await run_in_threadpool(_apply_settings, upd)
+
+    # ---------------------------------------------------------------- verify / retry / history
+    @app.post("/api/verify")
+    async def api_verify() -> dict[str, Any]:
+        if st.uploading:
+            raise HTTPException(409, "Verify runs after the upload (stop or let it finish first).")
+        ok, why = await run_in_threadpool(st.auth.ready_to_upload)
+        if not ok:
+            raise HTTPException(400, why)
+
+        def job(cancel: threading.Event, progress: scanner.Progress) -> Any:
+            return verify.verify(st.db, st.client(), cancel, progress)
+
+        try:
+            st.jobs.start("verify", job, _done)
+        except JobBusy as e:
+            raise HTTPException(409, str(e)) from e
+        return {"ok": True}
+
+    @app.get("/api/verify/summary")
+    async def api_verify_summary() -> dict[str, Any]:
+        return await run_in_threadpool(verify.final_summary, st.db)
+
+    @app.post("/api/retry")
+    async def api_retry() -> dict[str, Any]:
+        if st.uploading:
+            raise HTTPException(409, "Stop the upload first, or wait for it to finish.")
+        n = await run_in_threadpool(verify.retry_failed, st.db)
+        st.invalidate()
+        return {"queued": n}
+
+    @app.post("/api/fix/videos")
+    async def api_fix_videos(body: dict[str, Any]) -> dict[str, Any]:
+        action = str(body.get("action") or "")
+        if action not in ("split", "reencode", "skip"):
+            raise HTTPException(400, "action must be split, reencode or skip")
+        res = await run_in_threadpool(_apply_settings, {"big_video_action": action})
+        tools = await run_in_threadpool(fixers.tools_status)
+        n = st.db.scalar("SELECT COUNT(*) FROM files WHERE status='needs_fix' AND reason='too_big_video'")
+        return {**res, "videos": n, "tools": tools}
+
+    @app.get("/api/runs")
+    async def api_runs(limit: int = 100) -> dict[str, Any]:
+        rows = await run_in_threadpool(st.db.query, "SELECT * FROM runs ORDER BY id DESC LIMIT ?",
+                                       (max(1, min(limit, 1000)),))
+        return {"runs": [dict(r) for r in rows]}
+
+    @app.post("/api/notify/test")
+    async def api_notify_test() -> dict[str, Any]:
+        return await run_in_threadpool(st.notifier.send, "test", "Photo Mover", "Test notification", True)
+
+    @app.post("/api/pmset/restore")
+    async def api_pmset_restore() -> dict[str, Any]:
+        ok, err = await run_in_threadpool(checklist.restore_pmset, st.db)
+        return {"ok": ok, "error": err}
 
     @app.post("/api/shutdown")
     async def api_shutdown() -> dict[str, Any]:
@@ -418,8 +716,78 @@ def startup_state(db_path: Path | None = None) -> AppState:
     return st
 
 
+def validate_setting(k: str, v: Any) -> tuple[str | None, Any]:
+    """(error, cleaned value)."""
+    if k not in config.DEFAULT_SETTINGS:
+        return "unknown setting", v
+    default = config.DEFAULT_SETTINGS[k]
+    if isinstance(default, bool):
+        if not isinstance(v, bool):
+            return "must be true/false", v
+        return None, v
+    if isinstance(default, int):
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            return "must be a number", v
+        lo, hi = config.SETTING_RANGES.get(k, (0, 10_000))
+        if not lo <= v <= hi:
+            return f"must be between {lo} and {hi}", v
+        return None, v
+    v = str(v if v is not None else "").strip()
+    if k in config.SETTING_CHOICES and v not in config.SETTING_CHOICES[k]:
+        return "must be one of " + ", ".join(config.SETTING_CHOICES[k]), v
+    pat = config.SETTING_PATTERNS.get(k)
+    if pat and not re.fullmatch(pat, v):
+        return "invalid format", v
+    if k == "work_dir" and v:
+        pth = Path(v).expanduser()
+        if not pth.is_absolute() or str(pth).startswith("/Volumes/"):
+            return "must be a folder on this Mac's internal disk (not /Volumes/...)", v
+    return None, v
+
+
+def connection_test(st: AppState) -> dict[str, Any]:
+    """Sign-in works? Photos accepts us? Storage? (Uses 1 API request.)"""
+    out: dict[str, Any] = {"steps": []}
+
+    def step(name: str, ok: bool, detail: str) -> None:
+        out["steps"].append({"name": name, "ok": ok, "detail": detail})
+
+    try:
+        st.auth.access_token(force_refresh=True)
+        step("Google sign-in", True, f"Signed in as {st.auth.email}")
+    except AuthError as e:
+        step("Google sign-in", False, str(e))
+        return out
+    c = st.client()
+    try:
+        c.probe()
+        step("Google Photos", True, "Photos accepts uploads from this account")
+    except ApiError as e:
+        hint = {"not_enabled": " Enable the Photos Library API (SETUP.md step 2).",
+                "permission": " Turn on Google Photos for the account (SETUP.md step 5)."}.get(e.kind, "")
+        step("Google Photos", False, f"{e.args[0][:300]}{hint}")
+    except Exception as e:
+        step("Google Photos", False, str(e))
+    try:
+        sq = c.storage_quota()
+        chk = planner.storage_check(sq, int(st.extra()["progress"]["remaining_bytes"]))
+        step("Storage", chk["state"] in ("ok", "tight"), chk["message"])
+    except Exception as e:
+        step("Storage", True, f"Couldn't check (optional): {str(e)[:200]}")
+    out["ok"] = all(x["ok"] for x in out["steps"])
+    st.db.event("connection_test", "; ".join(f"{x['name']}: {'OK' if x['ok'] else x['detail']}"
+                                              for x in out["steps"]))
+    return out
+
+
 def clean_shutdown(st: AppState) -> None:
     log.info("Shutting down")
+    if st.uploading:
+        st.uploader.stop(wait=45)
+    if st.db.get_kv("pmset_previous"):
+        checklist.restore_pmset(st.db)
     st.jobs.cancel()
     st.jobs.join(timeout=30)
     st.db.backup("exit")

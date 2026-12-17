@@ -268,6 +268,54 @@ def check_sources() -> list[Check]:
     return out
 
 
+def check_google() -> list[Check]:
+    from .auth import AuthError, AuthManager, SecretStore, load_client_config
+
+    out: list[Check] = []
+    try:
+        load_client_config()
+        out.append(Check("Google client file", OK, str(config.client_secret_path())))
+    except AuthError as e:
+        out.append(Check("Google client file", WARN, str(e), "Follow SETUP.md, then add the file on the "
+                         "Google account screen (or: python -m photomover setup-client FILE.json)."))
+        return out
+    try:
+        SecretStore()._keyring()
+        out.append(Check("Keychain", OK, keychain_name()))
+    except AuthError as e:
+        out.append(Check("Keychain", FAIL, str(e), "Log in to the Mac normally (not via SSH) and try again."))
+        return out
+    p = config.db_path()
+    if not p.exists():
+        return out
+    from .db import Database
+
+    db = Database(p)
+    try:
+        st = AuthManager(db).status()
+    finally:
+        db.close()
+    if not st["signed_in"]:
+        out.append(Check("Google sign-in", WARN, st.get("error") or "Not signed in yet",
+                         "Google account screen > Sign in with Google."))
+    elif not st["confirmed"]:
+        out.append(Check("Google sign-in", WARN, f"Signed in as {st['email']} but not confirmed",
+                         "Google account screen > tick the box and Confirm."))
+    else:
+        warn = not st["domain_ok"] or st["missing_scopes"]
+        out.append(Check("Google sign-in", WARN if warn else OK, f"{st['email']}"
+                         + (" (not the expected domain)" if not st["domain_ok"] else "")
+                         + (" (missing permissions)" if st["missing_scopes"] else ""),
+                         "Sign out and sign in again with the right account, allowing everything." if warn else ""))
+    return out
+
+
+def keychain_name() -> str:
+    from .auth import keychain_backend_name
+
+    return keychain_backend_name()
+
+
 def run_checks(include_slow: bool = True) -> list[Check]:
     checks: list[Check] = []
     for name, fn in [
@@ -280,6 +328,10 @@ def run_checks(include_slow: bool = True) -> list[Check]:
         checks.append(_safe(name, fn))
     if include_slow:
         checks.append(_safe("exiftool", check_exiftool))
+    try:
+        checks.extend(check_google())
+    except Exception as e:
+        checks.append(Check("Google account", WARN, f"could not check: {e}"))
     try:
         checks.extend(check_sources())
     except Exception as e:
@@ -388,6 +440,9 @@ def run_selftest(use_exiftool: bool = True) -> SelfTestResult:
             csv_p = reports.export_csv(db, base / "selftest-report.csv")
             html_p = reports.export_html(db, base / "selftest-report.html")
             lines.append(f"ok   reports written ({csv_p.stat().st_size} + {html_p.stat().st_size} bytes)")
+            upload_ok, upload_lines = _selftest_upload(db, base)
+            ok = ok and upload_ok
+            lines.extend(upload_lines)
         finally:
             db.close()
         after = fixtures.snapshot_tree(drive)
@@ -409,6 +464,66 @@ def run_selftest(use_exiftool: bool = True) -> SelfTestResult:
     for line in lines:
         log.info("selftest: %s", line)
     return SelfTestResult(ok, lines, time.time() - t0)
+
+
+def _selftest_upload(db: Any, base: Path) -> tuple[bool, list[str]]:
+    """Upload the self-test files to Photo Mover's built-in *fake* Google Photos server (runs on
+    this Mac only; the real Google account is never contacted), with a few injected failures,
+    then verify. Exercises the real upload engine, retries, albums, date copies and journal."""
+    from . import verify
+    from .fakeapi import FakeGoogle
+    from .photos_api import PhotosClient
+    from .quota import QuotaCounter
+    from .uploader import Uploader
+
+    lines: list[str] = []
+    ok = True
+    fake = FakeGoogle(email="selftest@example.org").start()
+    try:
+        fake.access_tokens.add("selftest-token")
+        db.set_setting("work_dir", str(base / "work"))
+        db.set_setting("big_video_action", "skip")  # the sparse 11 GB test video isn't a real video
+        # A few realistic problems: a server error, a rate limit and a lost reply.
+        fake.inject("upload", "500", None, "429")
+        fake.inject("batchCreate", "lost_reply")
+        client = PhotosClient(lambda force=False: "selftest-token", QuotaCounter(db),
+                              endpoints=config.fake_endpoints(fake.url), timeout_read=20)
+        want = int(db.scalar("SELECT COUNT(*) FROM files WHERE status IN ('ready','needs_fix')") or 0)
+        up = Uploader(db, client, None, keep_awake=False, account="selftest",
+                      journal_path=base / "selftest-journal.jsonl")
+        up.start()
+        up.join(240)
+        if up.running:
+            up.stop(wait=30)
+            ok = False
+            lines.append("FAIL upload self-test did not finish within 4 minutes")
+        done = int(db.scalar("SELECT COUNT(*) FROM files WHERE status IN ('done','verified')") or 0)
+        failed = [dict(r) for r in db.query("SELECT relpath, reason, last_error FROM files WHERE status='failed'")]
+        if failed:
+            ok = False
+            for f in failed[:10]:
+                lines.append(f"FAIL upload {f['relpath']}: {f['reason']} {f['last_error']}")
+        if done == 0:
+            ok = False
+            lines.append(f"FAIL upload self-test uploaded nothing (expected about {want} files)")
+        else:
+            lines.append(f"ok   upload engine: {done} files uploaded to the built-in test server "
+                         f"(despite injected errors), {len(fake.albums)} albums")
+        vr = verify.verify(db, client)["counts"]
+        if vr.get("missing") or vr.get("failed_processing") or vr.get("verified", 0) < done:
+            ok = False
+            lines.append(f"FAIL verify: {vr}")
+        else:
+            lines.append(f"ok   verify: {vr.get('verified', 0)} items confirmed in the test server")
+        client.close()
+    except Exception as e:
+        ok = False
+        lines.append(f"FAIL upload self-test crashed: {type(e).__name__}: {e}")
+        log.exception("Upload self-test crashed")
+    finally:
+        fake.stop()
+        shutil.rmtree(base / "work", ignore_errors=True)
+    return ok, lines
 
 
 # --------------------------------------------------------------------------- diagnostics bundle

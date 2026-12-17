@@ -62,7 +62,7 @@ LEGAL = [
 ILLEGAL = [
     ("discovered", "done"), ("ready", "done"), ("ready", "uploading"), ("done", "ready"),
     ("done", "discovered"), ("verified", "queued"), ("verified", "ready"), ("uploaded_bytes", "ready"),
-    ("skipped", "queued"), ("duplicate", "queued"), ("uploading", "done"),
+    ("skipped", "queued"), ("duplicate", "queued"), ("uploading", "done"), ("uploaded_bytes", "discovered"),
 ]
 
 

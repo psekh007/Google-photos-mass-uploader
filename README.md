@@ -3,11 +3,13 @@
 Moves ~2 TB of photos and videos from an external drive into Google Photos, reliably:
 pause/stop/resume, a crash-proof local progress ledger, pre-flight checks and a simple UI.
 
-**Status: Milestone 1 of 5 is complete.** That covers scanning, pre-flight checks, duplicate
-detection, dates, reports, the UI, the CLI and the built-in troubleshooting. Nothing talks to
-Google yet: sign-in and the dry run come in Milestone 2, and uploading in Milestone 3.
+**Status: all 5 milestones are built.** Scanning and pre-flight checks, Google sign-in and a dry run,
+the uploader (pause/stop/resume, retries, daily-limit handling), fixes (dates written into copies,
+videos over 10 GB split or shrunk), verification, notifications and built-in troubleshooting.
+It has been tested end to end against a built-in fake Google Photos server, but **not yet against the
+real Google account** and **not on a real Mac**. Do the "first real run" steps below before the big upload.
 
-Photo Mover **never changes anything on your drive**. It only reads. Everything it writes goes into
+Photo Mover **never changes anything on your drive** and **never deletes anything from Google Photos**. It only reads. Everything it writes goes into
 `~/PhotoMover/` on the Mac's own disk: its database, logs and reports, plus the Python it installs for
 itself. The app folder is never written to, and the launcher refuses to run from an external drive, so
 your photo drive can't be written to by accident.
@@ -42,15 +44,40 @@ your photo drive can't be written to by accident.
 6. If macOS asks *"Terminal would like to access files on a removable volume"*, click **Allow**.
 
 ### Then
-1. **Sources** → *Choose folders…* (or type a path like `/Volumes/MyDrive/Photos`).
-2. **Overview** → *Scan drive*. Totals appear quickly; reading photo details and checking for
+1. **Google account** (once): follow [SETUP.md](SETUP.md) to make the Google client file (about 10 minutes),
+   add it, click *Sign in with Google*, then tick the box and *Confirm* the account. macOS may ask whether
+   Python can use the Keychain: click **Always Allow**. *Test connection* checks everything.
+2. **Sources** → *Choose folders…* (or type a path like `/Volumes/MyDrive/Photos`).
+3. **Overview** → *Scan drive*. Totals appear quickly; reading photo details and checking for
    duplicates continues in the background. You can stop at any time; the next scan picks up where it left off.
-3. **Pre-flight report** shows every file that won't upload, and why. Use *Export* for CSV/HTML.
-4. **Sources → Choose subfolders** to untick folders you don't want, then *Scan drive* again.
+4. **Pre-flight report** shows every file that won't upload, and why. Use *Export* for CSV/HTML.
+   **Sources → Choose subfolders** to untick folders you don't want, then *Scan drive* again.
+5. **Plan & checklist** → *Run dry run*: albums, number of Google requests, how many days it takes,
+   Google storage, plus a checklist (charger, Wi-Fi, disk space, tools).
+6. *Start upload*. You can close the browser tab; keep the Terminal window open. *Pause*, *Stop* and
+   *Continue* are safe at any time, as are unplugging the drive, losing Wi-Fi, the Mac sleeping or a crash:
+   it picks up where it left off without uploading anything twice.
+7. When it finishes, click **Verify in Google Photos**. A green banner means every file is confirmed in
+   Google Photos. If anything failed, the red banner lists why and has a *Retry these* button.
 
-### Optional (recommended) tools
-Photo Mover works without these, but they give full RAW/video support (and are needed later to split
-videos over 10 GB):
+### How long it takes
+Google allows **10,000 requests per day** per Google Cloud project. Each photo costs about one request
+(big videos one per 256 MB), plus one per 50 items to add them to albums. So roughly **9,000–9,500 files a
+day**: 150,000 files take about 16–17 days, 400,000 about 6 weeks, whatever the internet speed. When the daily
+limit is reached Photo Mover waits and continues by itself after midnight Pacific time (3 am in Toronto /
+Eastern time). You can ask Google for a higher limit (SETUP.md step 6); if it's granted, enter it under
+Settings → Speed → *Google requests per day*.
+
+### First real run (strongly recommended)
+Before the 2 TB upload, try it with one small folder:
+1. Sources → add a folder with ~20 photos and a video. Scan, dry run, upload, verify.
+2. Open <https://photos.google.com> with the same account: check the album, the dates of photos whose date came
+   from a file/folder name, and that the video plays.
+3. Then add the real folders (remove the test folder or keep it: already uploaded files are never sent again).
+
+### Recommended tools
+Photo Mover works without these, but they give full RAW/video support, write dates into copies, and are
+needed to split videos over 10 GB:
 
 1. Install Homebrew from <https://brew.sh> (copy the one-line command into Terminal).
 2. Run: `brew install exiftool ffmpeg`
@@ -69,6 +96,12 @@ videos over 10 GB):
 | "Photo Mover is already running" | It is open in another Terminal window; the launcher opens that one in your browser. |
 | Scan was interrupted (unplugged, Mac slept, crash) | Just start again. Progress is saved in a crash-proof database. |
 | Many "unreadable" files | The drive may be failing. Copy it to another drive before going further. |
+| "Daily limit" | Normal: Google's 10,000 requests/day. It continues by itself after midnight Pacific. Leave it running. |
+| "Sign in again" | Google account screen → *Sign in again*. The upload continues where it was. |
+| "Google refused the upload" / "Needs attention" | Google account → *Test connection* says which SETUP.md step to redo (API not enabled, Photos turned off for the account…). |
+| Keychain keeps asking for a password | Click **Always Allow** (not *Allow*). |
+| "Waiting for disk space" | Free space on the Mac (it needs room for temporary copies), or lower Settings → Fixes → work folder size. |
+| Red "Not finished" banner after the upload | *Retry these*, then *Continue upload*, then *Verify* again. The report's "Upload failed" category lists each file and the reason. |
 
 Inside the app, **Help & diagnostics** has the same checks, the self-test, the log viewer and a
 *Create diagnostics file* button. The diagnostics file contains logs, settings and file paths only,
@@ -89,7 +122,15 @@ Run these from the `photo-mover` folder in Terminal (`cd ~/photo-mover` first):
 ./Photo\ Mover.command --cli /Volumes/Drive/Photos   # add a folder, scan, print the summary
 ./Photo\ Mover.command --cli --report           # rescan all folders and write CSV/HTML reports
 ./Photo\ Mover.command summary | report | sources | diagnostics
+
+# Google (normally done in the app)
+./Photo\ Mover.command setup-client ~/Downloads/client_secret_XXXX.json
+./Photo\ Mover.command signin | signout | account
+./Photo\ Mover.command plan                     # dry run
+./Photo\ Mover.command upload                   # upload in this window; Ctrl+C stops safely
+./Photo\ Mover.command verify | retry
 ```
+The Terminal commands and the app can't run at the same time (they share the progress database); quit the app first.
 
 ---
 
@@ -99,7 +140,7 @@ Run these from the `photo-mover` folder in Terminal (`cd ~/photo-mover` first):
 |---|---|
 | **ready** | Will upload. It may carry notes: date taken from file/folder name (fixed in a copy before upload), no date found, TIFF/BMP may fail, Live Photo pair, has an .AAE/.XMP sidecar. |
 | **duplicate** | Byte-identical to another file on the drive(s). Only one copy is uploaded. The kept copy is the one with the best date information, then the shortest path. |
-| **needs_fix** | Video over 10 GB. Milestone 4 splits it losslessly or re-encodes it. |
+| **needs_fix** | Video over 10 GB. During the upload it is split losslessly into pieces under 10 GB ("Part 1 of 3"…) or, if you choose, re-encoded smaller. *Fix big videos…* on the Overview chooses. The original is never changed. |
 | **skipped** | Photo over 200 MB or 200 MP, smaller than 256×256, unsupported type (PSD, WebM…), empty, unreadable, sidecar file, or not a photo/video. |
 
 Google limits (checked 2026-12-17 against the Photos Library API discovery document and Google's
@@ -116,7 +157,7 @@ It finds exactly the same duplicates as hashing everything, but reads a small fr
 
 ```
 uv sync                  # install (Python 3.12+, managed by uv)
-uv run pytest            # 250+ tests; exiftool/ffprobe tests run if installed
+uv run pytest            # ~390 tests, incl. end-to-end uploads against the fake Google server
 uv run ruff check .
 uv run python -m photomover --no-browser
 ```
@@ -126,7 +167,14 @@ analyze → hash → finalize pipeline), `preflight.py` and `dates.py` (pure rul
 state machine, backups, crash recovery), `media.py` (exiftool batch, Pillow, built-in QuickTime
 parser, ffprobe), `mac.py` (Volume UUID, permissions, caffeinate, folder picker), `reports.py`,
 `doctor.py` (checks, self-test, diagnostics), `fixtures.py` (generated test drive) and `static/`
-(UI, no build step).
+(UI, no build step). Milestones 2–5: `auth.py` (OAuth loopback flow, Keychain), `photos_api.py`
+(Library API client), `quota.py` (own request counter, resets at midnight Pacific), `planner.py`
+(albums, estimates, dry run), `uploader.py` (the engine), `fixers.py` (exiftool date copies, ffmpeg
+split/re-encode), `verify.py`, `journal.py` (append-only record of created items), `notify.py`,
+`checklist.py`, and `fakeapi.py` (a fake Google server with fault injection, used by the tests and the
+self-test; `PHOTOMOVER_FAKE_GOOGLE=<url>` points the app at it).
 
 Data lives in `~/PhotoMover/` (override with `PHOTOMOVER_HOME`): `ledger.sqlite3` (WAL,
-`synchronous=FULL`), `backups/` (hourly + on exit, last 24 kept), `logs/`, `reports/`, `diagnostics/`.
+`synchronous=FULL`), `backups/` (hourly + on exit, last 24 kept), `logs/`, `reports/`, `diagnostics/`,
+`journal/uploads.jsonl`, `work/` (temporary copies, deleted after each upload), `client_secret.json`.
+The Google refresh token is only in the macOS Keychain (service "Photo Mover (Google)").

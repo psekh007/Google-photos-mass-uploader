@@ -73,7 +73,7 @@ def lock_path() -> Path:
 
 
 def ensure_dirs() -> None:
-    for d in (home_dir(), logs_dir(), backups_dir(), reports_dir(), diagnostics_dir()):
+    for d in (home_dir(), logs_dir(), backups_dir(), reports_dir(), diagnostics_dir(), journal_dir()):
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -97,12 +97,63 @@ UPLOAD_TOKEN_SAFE_SECONDS = 20 * 3600
 RESUMABLE_SESSION_VALID_SECONDS = 7 * 24 * 3600
 FILENAME_MAX_CHARS = 255
 
-SCOPES = [
-    "https://www.googleapis.com/auth/photoslibrary.appendonly",
-    "https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata",
-    "https://www.googleapis.com/auth/photoslibrary.edit.appcreateddata",
-]
-OPTIONAL_SCOPES = ["https://www.googleapis.com/auth/drive.metadata.readonly"]
+SCOPE_APPEND = "https://www.googleapis.com/auth/photoslibrary.appendonly"
+SCOPE_READ_APP = "https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata"
+SCOPE_EDIT_APP = "https://www.googleapis.com/auth/photoslibrary.edit.appcreateddata"
+SCOPE_DRIVE_META = "https://www.googleapis.com/auth/drive.metadata.readonly"
+SCOPES = [SCOPE_APPEND, SCOPE_READ_APP, SCOPE_EDIT_APP]
+OPTIONAL_SCOPES = [SCOPE_DRIVE_META]  # storage quota only
+# Needed to show which Google account will receive the uploads (spec safety rule 6).
+IDENTITY_SCOPES = ["openid", "https://www.googleapis.com/auth/userinfo.email"]
+REQUIRED_SCOPES = frozenset({SCOPE_APPEND, SCOPE_READ_APP})
+
+# Google's daily quotas reset at midnight Pacific time.
+QUOTA_TIMEZONE = "America/Los_Angeles"
+# Stop a little below the limit so verification/album calls still have room.
+QUOTA_RESERVE = 100
+
+# --------------------------------------------------------------------------- endpoints
+
+
+def api_endpoints() -> dict[str, str]:
+    """Google endpoints. PHOTOMOVER_FAKE_GOOGLE=<url> points everything at the built-in fake
+    server (self-test / tests only); the real account is never touched then."""
+    fake = os.environ.get("PHOTOMOVER_FAKE_GOOGLE", "").rstrip("/")
+    if fake:
+        return fake_endpoints(fake)
+    return {
+        "photos": "https://photoslibrary.googleapis.com/v1",
+        "token": "https://oauth2.googleapis.com/token",
+        "auth": "https://accounts.google.com/o/oauth2/auth",
+        "userinfo": "https://openidconnect.googleapis.com/v1/userinfo",
+        "drive_about": "https://www.googleapis.com/drive/v3/about",
+        "revoke": "https://oauth2.googleapis.com/revoke",
+        "probe": "https://www.google.com/generate_204",
+    }
+
+
+def fake_endpoints(fake: str) -> dict[str, str]:
+    fake = fake.rstrip("/")
+    return {
+        "photos": fake + "/v1",
+        "token": fake + "/token",
+        "auth": fake + "/auth",
+        "userinfo": fake + "/userinfo",
+        "drive_about": fake + "/drive/v3/about",
+        "revoke": fake + "/revoke",
+        "probe": fake + "/generate_204",
+    }
+
+
+def client_secret_path() -> Path:
+    return home_dir() / "client_secret.json"
+
+
+def journal_dir() -> Path:
+    return home_dir() / "journal"
+
+
+KEYCHAIN_SERVICE = "Photo Mover (Google)"
 
 # --------------------------------------------------------------------------- file types
 
@@ -159,9 +210,73 @@ EXIFTOOL_TIMEOUT_S = 120
 BACKUP_KEEP = 24
 BACKUP_INTERVAL_S = 3600
 
+# --------------------------------------------------------------------------- uploads
+
+RESUMABLE_THRESHOLD = 50 * 1024 * 1024  # spec: resumable protocol for files over ~50 MB
+READ_BLOCK = 256 * 1024
+CONCURRENCY_START = 3
+CONCURRENCY_MAX = 6
+STALL_SECONDS = 600  # spec: no bytes for 10 minutes -> reconnect
+SPLIT_TARGET_BYTES = 9_500_000_000  # spec: <= 9.5 GB segments
+ALBUM_SAFE_ITEMS = 19_500  # stay under Google's 20,000 with room for split-video pieces
+
 DEFAULT_SETTINGS: dict[str, object] = {
     "hash_all_files": False,  # False = only hash files that share a size (much faster, same result)
     "use_mtime_fallback": False,  # treat file modified time as the capture date when nothing else
     "min_dimension": MIN_DIMENSION,
     "work_dir": "",  # empty = default ~/PhotoMover/work
+    # albums & order
+    "album_mode": "folders",  # folders | flat
+    "upload_order": "small_first",  # small_first (photos small->large, then videos) | by_folder
+    # speed
+    "concurrency_auto": True,
+    "concurrency": CONCURRENCY_START,  # start value (auto) or fixed value
+    "bandwidth_limit_mbps": 0,  # MB/s cap during the day; 0 = no cap
+    "night_full_speed": True,
+    "night_start": "22:00",
+    "night_end": "07:00",
+    "chunk_mb": 256,  # resumable chunk size; each chunk is one API request
+    "max_attempts": 8,
+    "daily_request_limit": REQUESTS_PER_DAY,
+    # fixes
+    "date_fix": "fix",  # fix (write date into a copy) | as_is
+    "write_year_only_dates": True,
+    "big_video_action": "split",  # split | reencode | skip
+    "reencode_quality": 60,
+    "work_dir_max_gb": 40,
+    "min_free_gb": 15,
+    # notifications
+    "notify_mac": True,
+    "ntfy_topic": "",
+    "ntfy_server": "https://ntfy.sh",
+    # mac
+    "pmset_disksleep": False,
+    "expected_domain": "studentrelief.ca",
 }
+
+SETTING_CHOICES: dict[str, tuple[str, ...]] = {
+    "album_mode": ("folders", "flat"),
+    "upload_order": ("small_first", "by_folder"),
+    "date_fix": ("fix", "as_is"),
+    "big_video_action": ("split", "reencode", "skip"),
+}
+SETTING_RANGES: dict[str, tuple[int, int]] = {
+    "min_dimension": (0, 10000),
+    "concurrency": (1, 12),
+    "bandwidth_limit_mbps": (0, 10000),
+    "chunk_mb": (8, 4096),
+    "max_attempts": (1, 50),
+    "daily_request_limit": (100, 10_000_000),
+    "reencode_quality": (1, 100),
+    "work_dir_max_gb": (2, 100000),
+    "min_free_gb": (1, 100000),
+}
+SETTING_PATTERNS: dict[str, str] = {
+    "night_start": r"([01]\d|2[0-3]):[0-5]\d",
+    "night_end": r"([01]\d|2[0-3]):[0-5]\d",
+    "ntfy_topic": r"[A-Za-z0-9_\-]{0,64}",
+    "ntfy_server": r"https://[A-Za-z0-9.\-]+(:\d+)?/?",
+    "expected_domain": r"[A-Za-z0-9.\-]{0,253}",
+}
+# Settings that change pre-flight decisions (reclassify from the ledger when they change).
+PREFLIGHT_SETTINGS = frozenset({"min_dimension", "use_mtime_fallback"})

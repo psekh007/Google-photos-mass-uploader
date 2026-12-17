@@ -155,6 +155,9 @@ def list_files(
     elif category.startswith("reason:"):
         where += " AND f.reason=?"
         params.append(category[7:])
+    elif category.startswith("status:") and category[7:] in ("failed", "done", "verified", "queued", "uploading"):
+        where += " AND f.status=?"
+        params.append(category[7:])
     elif category.startswith("flag:"):
         where += " AND f.status NOT IN ('skipped','duplicate') AND (','||f.flags||',') LIKE ?"
         params.append(f"%,{category[5:]},%")

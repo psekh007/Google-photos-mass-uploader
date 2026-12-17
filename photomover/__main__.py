@@ -5,6 +5,14 @@
   python -m photomover doctor          check the setup and explain how to fix problems
   python -m photomover selftest        run the full pipeline on generated test files
   python -m photomover summary|report|sources|diagnostics
+
+Google Photos (normally done in the app; these work in the Terminal too):
+  python -m photomover setup-client FILE.json   install the Google OAuth client file
+  python -m photomover signin | signout | account
+  python -m photomover plan [--no-speed-test]   dry run: albums, requests, time, storage
+  python -m photomover upload                   upload in the foreground (Ctrl+C stops safely)
+  python -m photomover verify                   check every uploaded item with Google Photos
+  python -m photomover retry                    put failed files back in the queue
 """
 
 from __future__ import annotations
@@ -12,6 +20,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import logging
+import math
 import os
 import signal
 import socket
@@ -218,6 +227,260 @@ def cmd_diagnostics(_: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- Google commands
+
+
+def _open_ledger_exclusive() -> tuple[Any, Any]:
+    from .db import open_or_recover
+
+    lock = _acquire_lock()
+    if lock is None:
+        print("The Photo Mover app is running. Use the app, or quit it first, then run this again.")
+        raise SystemExit(4)
+    db, msg = open_or_recover()
+    if msg:
+        print("NOTE:", msg)
+    return db, lock
+
+
+def cmd_setup_client(args: argparse.Namespace) -> int:
+    from .auth import AuthError, save_client_config
+
+    if not args.paths:
+        print("Usage: python -m photomover setup-client ~/Downloads/client_secret_XXXX.json")
+        return 2
+    try:
+        text = Path(args.paths[0]).expanduser().read_text(encoding="utf-8")
+        save_client_config(text)
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"Could not read that file: {e}")
+        return 2
+    except AuthError as e:
+        print(f"That file can't be used: {e}")
+        return 2
+    print(f"Google client file installed at {config.client_secret_path()}. Next: python -m photomover signin")
+    return 0
+
+
+def _print_account(a: dict[str, Any]) -> None:
+    if not a["client"]:
+        print("Google client file: MISSING -", a["client_error"])
+        return
+    print("Google client file: OK", a.get("client_hint") or "")
+    if not a["signed_in"]:
+        print("Signed in: NO", ("- " + a["error"]) if a.get("error") else "")
+        return
+    print("Signed in as:", a["email"], "" if a["domain_ok"] else f"  (WARNING: not a @{a['expected_domain']} account)")
+    print("Confirmed for upload:", "yes" if a["confirmed"] else "NO")
+    if a["missing_scopes"]:
+        print("Missing permissions:", ", ".join(a["missing_scopes"]), "- sign in again and allow everything")
+    print("Keychain:", a.get("keychain"))
+
+
+def cmd_account(_: argparse.Namespace) -> int:
+    from .auth import AuthManager
+    from .db import open_or_recover
+
+    db, _msg = open_or_recover()
+    a = AuthManager(db).status()
+    _print_account(a)
+    db.close()
+    return 0 if a["signed_in"] and a["confirmed"] else 1
+
+
+def _ask_confirm(auth: Any, email: str) -> bool:
+    print()
+    print("=" * 70)
+    print(f"  Photos will be uploaded to the Google account:  {email}")
+    print("=" * 70)
+    try:
+        ans = input(f"Type the email address again to confirm ({email}): ").strip()
+    except EOFError:
+        ans = ""
+    if ans.lower() != email.lower():
+        print("Not confirmed. Nothing will be uploaded until you confirm (run 'signin' again or use the app).")
+        return False
+    auth.confirm(ans)
+    print("Confirmed.")
+    return True
+
+
+def cmd_signin(args: argparse.Namespace) -> int:
+    from .auth import AuthError, AuthManager, cli_sign_in
+
+    db, lock = _open_ledger_exclusive()
+    try:
+        auth = AuthManager(db)
+        try:
+            email = cli_sign_in(auth, open_browser=not args.no_browser)
+        except AuthError as e:
+            print(f"Sign-in failed: {e}")
+            return 2
+        print("Signed in as", email)
+        a = auth.status()
+        if not a["domain_ok"]:
+            print(f"WARNING: this is not a @{a['expected_domain']} account.")
+        if a["missing_scopes"]:
+            print("Google didn't grant every permission. Sign in again and tick every box.")
+            return 2
+        return 0 if (a["confirmed"] or _ask_confirm(auth, email)) else 1
+    finally:
+        db.close()
+        lock.close()
+
+
+def cmd_signout(_: argparse.Namespace) -> int:
+    from .auth import AuthManager
+
+    db, lock = _open_ledger_exclusive()
+    try:
+        AuthManager(db).sign_out()
+        print("Signed out. The sign-in was removed from the Keychain. Upload progress is kept.")
+        return 0
+    finally:
+        db.close()
+        lock.close()
+
+
+def _client(db: Any, auth: Any) -> Any:
+    from .photos_api import PhotosClient
+    from .quota import QuotaCounter
+
+    return PhotosClient(auth.token_provider(), QuotaCounter(db))
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    from . import planner
+    from .auth import AuthManager
+    from .reports import human_bytes as hb
+
+    db, lock = _open_ledger_exclusive()
+    try:
+        auth = AuthManager(db)
+        online = auth.status()["signed_in"]
+        if not online:
+            print("Not signed in: planning offline (no storage check or speed test).")
+        client = _client(db, auth) if online else None
+        p = planner.dry_run(db, client, run_speed_test=online and not args.no_speed_test)
+        e = p["estimate"]
+        print()
+        print(f" To upload:        {e['files']:,} files ({e['items']:,} items), {hb(e['bytes'])}")
+        print(f" Albums:           {p['albums']['count']:,}" + (f" ({len(p['albums']['split'])} split into parts)"
+                                                                 if p['albums']['split'] else ""))
+        r = e["requests"]
+        print(f" Google requests:  {r['total']:,} (uploads {r['uploads']:,}, album adds {r['batch_create']:,}, "
+              f"new albums {r['albums']:,}, verify {r['verify']:,})")
+        print(f" Daily limit:      {r['daily_limit']:,}/day -> about {max(1, math.ceil(e['quota_days']))} day(s)")
+        if p.get("speed") and p["speed"].get("bytes_per_s"):
+            print(f" Upload speed:     {hb(p['speed']['bytes_per_s'])}/s")
+        if e.get("estimated_seconds"):
+            print(f" Estimated time:   about {e['estimated_seconds'] / 3600:.1f} hours")
+        print(f" Google storage:   {p['storage']['message']}")
+        if client is not None:
+            client.close()
+        return 0
+    finally:
+        db.close()
+        lock.close()
+
+
+def cmd_upload(args: argparse.Namespace) -> int:
+    from . import checklist, uploader
+    from .auth import AuthManager
+    from .notify import Notifier
+    from .reports import human_bytes as hb
+
+    db, lock = _open_ledger_exclusive()
+    try:
+        auth = AuthManager(db)
+        ok, why = auth.ready_to_upload()
+        if not ok:
+            print("Can't upload yet:", why)
+            print("Run: python -m photomover signin")
+            return 2
+        print(f"Uploading to {auth.email}. Press Ctrl+C once to stop safely (progress is saved).")
+        if db.get_settings().get("pmset_disksleep") and sys.platform == "darwin":
+            okp, err = checklist.apply_pmset(db)
+            if not okp:
+                print("Disk-sleep setting not changed:", err)
+        client = _client(db, auth)
+        up = uploader.Uploader(db, client, auth, notify=Notifier(db), account=auth.email)
+        prev = signal.getsignal(signal.SIGINT)
+
+        def on_int(*_: Any) -> None:
+            print("\nStopping safely... (this can take up to a minute)", file=sys.stderr)
+            threading.Thread(target=up.stop, daemon=True).start()
+
+        signal.signal(signal.SIGINT, on_int)
+        up.start()
+        last = ""
+        try:
+            while up.running:
+                up.join(2.0)
+                sn = up.snapshot()
+                pn = uploader.progress_numbers(db) if int(time.time()) % 10 < 2 else None
+                line = (f"\r  {sn['phase']:<15} {hb(sn['session']['bytes'])} this run, {sn['session']['files_done']:,} "
+                        f"files, {hb(sn['speed_bps'] or 0)}/s")
+                if pn:
+                    line += f", {pn['percent']:.1f}% overall"
+                if sn["message"] and sn["phase"] not in ("uploading",):
+                    line += " - " + sn["message"][:60]
+                if line != last:
+                    sys.stderr.write(line[:150].ljust(150)[:150])
+                    sys.stderr.flush()
+                    last = line
+        finally:
+            signal.signal(signal.SIGINT, prev)
+            if db.get_kv("pmset_previous"):
+                checklist.restore_pmset(db)
+            client.close()
+        sys.stderr.write("\n")
+        print(f"Upload ended ({up.stop_reason}).")
+        _print_summary(db)
+        return 0
+    finally:
+        db.close()
+        lock.close()
+
+
+def cmd_verify(_: argparse.Namespace) -> int:
+    from . import verify
+    from .auth import AuthManager
+
+    db, lock = _open_ledger_exclusive()
+    try:
+        auth = AuthManager(db)
+        ok, why = auth.ready_to_upload()
+        if not ok:
+            print("Can't verify yet:", why)
+            return 2
+        client = _client(db, auth)
+        try:
+            r = verify.verify(db, client)
+        finally:
+            client.close()
+        print("Checked:", r)
+        fs = verify.final_summary(db)
+        print(fs["message"])
+        return 0 if fs["state"] == "green" else 1
+    finally:
+        db.close()
+        lock.close()
+
+
+def cmd_retry(_: argparse.Namespace) -> int:
+    from . import verify
+
+    db, lock = _open_ledger_exclusive()
+    try:
+        n = verify.retry_failed(db)
+        print(f"{n:,} failed file(s) will be tried again on the next upload.")
+        return 0
+    finally:
+        db.close()
+        lock.close()
+
+
 # --------------------------------------------------------------------------- UI server
 
 
@@ -349,15 +612,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-browser", action="store_true", help="don't open the browser")
     p.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     p.add_argument("--no-exiftool", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--no-speed-test", action="store_true", help="with plan: skip the upload speed test")
     p.add_argument("-v", "--verbose", action="store_true")
     p.add_argument("--version", action="version", version=f"{config.APP_NAME} {config.APP_VERSION}")
     p.add_argument("command", nargs="?", default=None,
-                   help="ui (default), doctor, selftest, summary, report, sources, diagnostics, or a PATH with --cli")
+                   help="ui (default), doctor, selftest, summary, report, sources, diagnostics, setup-client, signin, "
+                        "signout, account, plan, upload, verify, retry, or a PATH with --cli")
     p.add_argument("paths", nargs="*", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
 
     commands = {"ui": cmd_ui, "doctor": cmd_doctor, "selftest": cmd_selftest, "summary": cmd_summary,
-                "report": cmd_report, "sources": cmd_sources, "diagnostics": cmd_diagnostics}
+                "report": cmd_report, "sources": cmd_sources, "diagnostics": cmd_diagnostics,
+                "setup-client": cmd_setup_client, "signin": cmd_signin, "signout": cmd_signout,
+                "account": cmd_account, "plan": cmd_plan, "upload": cmd_upload, "verify": cmd_verify,
+                "retry": cmd_retry}
     if args.cli:
         if args.command and args.command not in commands:
             args.paths = [args.command, *args.paths]

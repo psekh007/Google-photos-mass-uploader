@@ -6,3 +6,4 @@ __pycache__/
 .DS_Store
 client_secret*.json
 *.sqlite3
+!tests/data/*.sqlite3

@@ -87,4 +87,14 @@ table.t th { font-weight: 500; color: var(--muted); font-size: 12px; }
 pre.log { background: var(--bg2); padding: 12px; border-radius: var(--radius); max-height: 420px; overflow: auto; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
 .hidden { display: none !important; }
 label.opt { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line); }
-.toast { position: fixed; bottom: 48px; right: 24px; background: var(--fg); color: var(--bg); padding: 10px 14px; border-radius: 10px; max-width: 440px; z-index: 20; }
+#toasts { position: fixed; bottom: 48px; right: 24px; display: flex; flex-direction: column; gap: 8px; z-index: 20; max-width: 440px; }
+.toast { background: var(--fg); color: var(--bg); padding: 10px 14px; border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
+.banner.good { background: var(--green-bg); border-left-color: var(--green); }
+.tile.green .n { color: var(--green); }
+.opt-box { border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 16px 8px; margin: 8px 0; }
+label.opt .lbl { min-width: 190px; font-weight: 600; }
+input.tm { min-width: 0 !important; width: 70px; }
+.errtext { color: var(--red); } .warntext { color: var(--amber); }
+.sticky-save { position: sticky; bottom: 40px; background: var(--bg); padding: 8px 0; }
+#upload-box { margin: 8px 0 4px; }
+#upload-box .list { margin: 8px 0; }

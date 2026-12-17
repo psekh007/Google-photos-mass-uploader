@@ -1,0 +1,1264 @@
+"""Upload engine.
+
+Two-step Library API flow: bytes -> upload token (raw for small files, resumable for big ones),
+then mediaItems:batchCreate (max 50) into the planned album. Every state change is committed
+to the ledger before the next step, so a crash, quit or power cut loses at most the chunk in
+flight. Resume logic comes only from the ledger; Google is never listed.
+
+Units of work: a file, or a "part" (a piece of a split / re-encoded video over 10 GB).
+
+Threads: one controller (scheduling, pausing, waiting states, watchdog), up to N upload
+workers, and one batchCreate worker.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import os
+import random
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import config, fixers, journal, mac, planner, reports, scanner
+from .auth import AuthError
+from .db import Database, now_iso
+from .photos_api import ApiError, Cancelled, PhotosClient, SourceReadError, Throttle, Transfer
+from .quota import QuotaCounter, QuotaExhausted
+
+log = logging.getLogger("photomover.uploader")
+
+MAX_CREATE_TRIES = 3
+
+
+# ---------------------------------------------------------------------------- units
+
+
+@dataclass
+class Unit:
+    kind: str  # file | part
+    id: int
+    file_id: int
+    source_id: int
+    relpath: str
+    name: str  # file name Google will see
+    album_id: int | None
+    status: str
+    row: dict[str, Any]
+    part: dict[str, Any] | None = None
+    path: str | None = None  # what we actually upload (source, date-fixed copy or piece)
+    size: int = 0
+    token: str | None = None
+    token_at: float = 0.0
+    create_tries: int = 0
+    transfer: Transfer = field(default_factory=Transfer)
+    stage: str = "queued"
+
+    @property
+    def key(self) -> tuple[str, int]:
+        return (self.kind, self.id)
+
+    @property
+    def label(self) -> str:
+        if self.part:
+            return f"{self.relpath} (piece {self.part['part_index']}/{self.part['part_count']})"
+        return self.relpath
+
+
+def _iso_age(ts: str | None) -> float:
+    if not ts:
+        return 1e12
+    try:
+        return (dt.datetime.now().astimezone() - dt.datetime.fromisoformat(ts)).total_seconds()
+    except ValueError:
+        return 1e12
+
+
+def backoff_seconds(attempt: int, retry_after: float | None = None) -> float:
+    if retry_after:
+        return min(900.0, retry_after + random.uniform(0, 2))
+    base = min(900.0, 2.0 ** min(attempt, 10))
+    return base * random.uniform(0.5, 1.5)
+
+
+# ---------------------------------------------------------------------------- engine
+
+
+class Uploader:
+    def __init__(self, db: Database, client: PhotosClient, auth: Any = None,
+                 notify: Callable[[str, str, str], None] | None = None, keep_awake: bool = True,
+                 stall_seconds: float = config.STALL_SECONDS, account: str | None = None,
+                 on_done: Callable[[str], None] | None = None, journal_path: Any = None) -> None:
+        self.db = db
+        self.client = client
+        self.auth = auth
+        self.notify = notify or (lambda kind, title, msg: None)
+        self.journal_path = journal_path  # None = the real journal (~/PhotoMover/journal)
+        self.keep_awake = keep_awake
+        self.stall_seconds = stall_seconds
+        self.account = account
+        self.on_done = on_done
+        self.stop_reason: str | None = None
+        self.quota = client.quota if isinstance(client.quota, QuotaCounter) else QuotaCounter(db)
+        self.settings = db.get_settings()
+        self.throttle = Throttle(0)
+        self._lock = threading.RLock()
+        self._pause = threading.Event()
+        self._stop = threading.Event()
+        self._abort = threading.Event()  # cancels in-flight byte streams (Stop)
+        self._chunk_pause = threading.Event()  # resumable uploads stop at the next chunk
+        self._thread: threading.Thread | None = None
+        self._workers: dict[tuple[str, int], threading.Thread] = {}
+        self._inflight: dict[tuple[str, int], Unit] = {}
+        self._create_q: deque[Unit] = deque()
+        self._create_thread: threading.Thread | None = None
+        self._not_before: dict[tuple[str, int], float] = {}
+        self._skip: set[tuple[str, int]] = set()
+        self._queue: deque[Unit] = deque()
+        self._roots: dict[int, tuple[float, Any]] = {}
+        self.phase = "idle"
+        self.message = ""
+        self.resume_at: str | None = None
+        self.run_id: int | None = None
+        self.started_at: float | None = None
+        self.concurrency = int(self.settings.get("concurrency") or config.CONCURRENCY_START)
+        self.stats = {"bytes": 0, "files_done": 0, "files_failed": 0, "pieces_done": 0, "errors": 0}
+        self._window: dict[str, float] = {"t0": time.monotonic(), "bytes0": 0, "errors": 0, "prev_rate": 0.0}
+        self._speed_samples: deque[tuple[float, int]] = deque(maxlen=120)
+        self._last_progress = time.monotonic()
+        self._moved = 0  # bytes actually sent over the network this run
+        self._announced: str | None = None
+        self._last_refill = 0.0
+        self._recent_errors: deque[float] = deque(maxlen=200)
+        self._waiting: tuple[str, float] | None = None  # (kind, recheck at monotonic)
+        self._error_notified = 0.0
+        self.awake = mac.KeepAwake()
+
+    # ------------------------------------------------------------------ controls
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        if self.running:
+            raise RuntimeError("Upload already running")
+        self._stop.clear()
+        self._abort.clear()
+        self._pause.clear()
+        self._chunk_pause.clear()
+        self._thread = threading.Thread(target=self._main, name="uploader", daemon=True)
+        self._thread.start()
+
+    def pause(self) -> None:
+        if self.running:
+            self._pause.set()
+            self._chunk_pause.set()
+            self.db.event("paused", "Upload paused")
+
+    def resume(self) -> None:
+        self._pause.clear()
+        self._chunk_pause.clear()
+        with self._lock:
+            self._waiting = None  # user asked to retry now (e.g. after fixing a permission)
+            self._not_before.clear()
+        if self.running:
+            self.db.event("resumed", "Upload resumed")
+
+    def stop(self, wait: float | None = None) -> None:
+        if not self.running:
+            return
+        self.db.event("stopping", "Stop requested: saving progress")
+        self._stop.set()
+        self._abort.set()
+        self._chunk_pause.set()
+        # Abandon requests that are waiting on Google: the ledger already has everything needed
+        # to resume (resumable sessions keep their confirmed offset).
+        self.client.reset_connections()
+        if wait:
+            self.join(wait)
+
+    def join(self, timeout: float | None = None) -> None:
+        t = self._thread
+        if t is not None:
+            t.join(timeout)
+
+    def set_speed(self, limit_mbps: float | None = None, concurrency: int | None = None,
+                  auto: bool | None = None) -> None:
+        if limit_mbps is not None:
+            self.db.set_setting("bandwidth_limit_mbps", int(limit_mbps))
+        if auto is not None:
+            self.db.set_setting("concurrency_auto", bool(auto))
+        if concurrency is not None:
+            c = max(1, min(12, int(concurrency)))
+            self.db.set_setting("concurrency", c)
+            self.concurrency = c
+        self.settings = self.db.get_settings()
+        self._update_rate()
+
+    # ------------------------------------------------------------------ main loop
+    def _main(self) -> None:
+        stop_reason = "finished"
+        try:
+            self._begin_run()
+            stop_reason = self._loop()
+        except Exception as e:
+            log.exception("Uploader crashed")
+            stop_reason = f"error: {type(e).__name__}: {e}"
+            self._set_phase("error", f"Unexpected error: {e}. Progress is saved; press Resume or restart.")
+        finally:
+            self._finish_run(stop_reason)
+
+    def _begin_run(self) -> None:
+        self.started_at = time.time()
+        self.settings = self.db.get_settings()
+        self.concurrency = int(self.settings.get("concurrency") or config.CONCURRENCY_START)
+        if not self.settings.get("concurrency_auto", True):
+            self.concurrency = max(1, self.concurrency)
+        with self.db.write() as c:
+            cur = c.execute("INSERT INTO runs(started_at, mode, account) VALUES (?,?,?)",
+                            (now_iso(), "upload", self.account))
+            self.run_id = cur.lastrowid
+        self.db.event("run_started", f"Upload started (to {self.account or 'Google'})")
+        if self.keep_awake:
+            self.awake.start()
+        self._set_phase("preparing", "Planning albums and checking where we left off")
+        planner.plan_albums(self.db)
+        self._recover()
+        try:
+            fixers.clean_orphans(self.db, self.settings)
+        except Exception:
+            log.warning("Work-folder cleanup failed", exc_info=True)
+        self._update_rate()
+
+    def _finish_run(self, stop_reason: str) -> None:
+        # Make sure nothing is left mid-air in memory: everything is already in the ledger.
+        self._abort.set()
+        for t in list(self._workers.values()):
+            t.join(timeout=30)
+        if self._create_thread is not None:
+            self._create_thread.join(timeout=60)
+        if self.keep_awake:
+            self.awake.stop()
+        with self.db.write() as c:
+            c.execute("UPDATE runs SET ended_at=?, bytes_uploaded=?, files_done=?, files_failed=?, requests=?, "
+                      "stop_reason=? WHERE id=?",
+                      (now_iso(), self.stats["bytes"], self.stats["files_done"], self.stats["files_failed"],
+                       self.client.requests_sent, stop_reason, self.run_id))
+        msg = (f"Upload run ended ({stop_reason}): {self.stats['files_done']} files, "
+               f"{reports.human_bytes(self.stats['bytes'])} uploaded, {self.stats['files_failed']} failed.")
+        self.db.event("run_ended", msg, level="info" if stop_reason == "finished" else "warning")
+        if stop_reason == "finished":
+            self._set_phase("done", msg)
+            self.notify("finished", "Photo Mover: upload finished", msg)
+        elif self.phase not in ("error",):
+            self._set_phase("stopped", msg)
+        self.stop_reason = stop_reason
+        self.db.backup("run-end")
+        if self.on_done is not None:
+            try:
+                self.on_done(stop_reason)
+            except Exception:
+                log.exception("on_done failed")
+
+    def _loop(self) -> str:
+        last_adapt = time.monotonic()
+        while True:
+            if self._stop.is_set():
+                self._set_phase("stopping", "Stopping: saving progress")
+                self._flush_creates(force=True, final=True)
+                return "stopped by user"
+            self._sample_speed()
+            self._update_rate()
+            self._maybe_flush_creates()
+            self._expire_tokens()
+            if self._pause.is_set():
+                if not self._inflight:
+                    self._set_phase("paused", "Paused. Press Resume to continue.")
+                else:
+                    self._set_phase("pausing", "Pausing: letting current files reach a safe point")
+                time.sleep(0.3)
+                continue
+            if self._handle_waiting():
+                time.sleep(0.5)
+                continue
+            if (not self._queue and len(self._inflight) < self.concurrency
+                    and time.monotonic() - self._last_refill > 1.0):
+                self._last_refill = time.monotonic()
+                self._refill()
+            started = self._schedule()
+            busy = bool(self._inflight) or bool(self._create_q) or self._create_running()
+            if not started and not busy:
+                if not self._queue and not self._refill():
+                    if self._only_disconnected_left():
+                        self._wait("drive", 10, "Waiting for the drive to be reconnected")
+                        continue
+                    if self._not_before:
+                        soonest = min(self._not_before.values()) - time.monotonic()
+                        self._set_phase("retrying", f"Retrying some files in {max(1, int(soonest))}s")
+                        time.sleep(min(2.0, max(0.2, soonest)))
+                        if soonest <= 0:
+                            self._not_before = {k: v for k, v in self._not_before.items() if v > time.monotonic()}
+                        continue
+                    self._flush_creates(force=True, final=True)
+                    if not self._create_q:
+                        return "finished"
+            if self._inflight and self.phase not in ("uploading",):
+                self._set_phase("uploading", "")
+                self._announced = None
+            self._watchdog()
+            if time.monotonic() - last_adapt > 30:
+                self._adapt()
+                last_adapt = time.monotonic()
+            time.sleep(0.2)
+
+    # ------------------------------------------------------------------ phase/waiting
+    def _set_phase(self, phase: str, message: str, resume_at: str | None = None) -> None:
+        with self._lock:
+            changed = phase != self.phase
+            self.phase, self.message, self.resume_at = phase, message, resume_at
+        if changed:
+            log.info("Phase: %s %s", phase, message)
+
+    def _wait(self, kind: str, recheck_s: float, message: str, resume_at: str | None = None) -> None:
+        with self._lock:
+            first = self._announced != kind
+            self._announced = kind
+            self._waiting = (kind, time.monotonic() + recheck_s)
+        phase = {"quota": "daily_limit", "network": "waiting_network", "drive": "waiting_drive",
+                 "auth": "signed_out", "blocked": "blocked", "space": "waiting_space"}.get(kind, kind)
+        self._set_phase(phase, message, resume_at)
+        if first:
+            lvl = "warning"
+            self.db.event({"quota": "quota_hit", "network": "network_lost", "drive": "drive_disconnected",
+                           "auth": "signed_out", "blocked": "blocked", "space": "low_space"}.get(kind, kind),
+                          message, level=lvl)
+            if kind in ("quota", "drive", "network", "auth", "blocked"):
+                self.notify(kind, "Photo Mover", message)
+
+    def _handle_waiting(self) -> bool:
+        """True while we're waiting for something outside our control."""
+        with self._lock:
+            w = self._waiting
+        if w is None:
+            return False
+        kind, at = w
+        if time.monotonic() < at:
+            return True
+        ok = True
+        if kind == "network":
+            ok = self.client.probe_internet()
+            if ok:
+                self.client.reset_connections()
+                self.db.event("network_back", "Internet connection is back; continuing")
+            else:
+                self._wait("network", 15, "Waiting for the internet connection to come back")
+        elif kind == "quota":
+            ok = self.quota.remaining(config.QUOTA_RESERVE // 2) > 0
+            if not ok:
+                self._wait_quota()
+        elif kind == "auth":
+            try:
+                self.client.get_token(True)
+                self.db.event("signed_in_again", "Google sign-in works again; continuing")
+            except Exception:
+                ok = False
+                self._wait("auth", 15, "Google sign-in expired. Open Photo Mover > Setup and sign in again.")
+        elif kind == "drive":
+            self._roots.clear()
+            ok = True  # the scheduler re-checks the drives
+        elif kind in ("blocked", "space"):
+            ok = True  # retry once per interval
+        if ok:
+            with self._lock:
+                self._waiting = None
+        return not ok
+
+    def _wait_quota(self, resume_at: dt.datetime | None = None) -> None:
+        from .quota import next_reset
+        r = resume_at or next_reset()
+        local = r.astimezone()
+        secs = max(60.0, (r - dt.datetime.now(r.tzinfo)).total_seconds())
+        self._wait("quota", min(secs, 900), f"Daily Google limit reached - resuming automatically at "
+                   f"{local.strftime('%a %H:%M')}", resume_at=local.isoformat())
+
+    # ------------------------------------------------------------------ recovery
+    def _recover(self) -> None:
+        """Bring the ledger's in-between states back to something we can continue from."""
+        safe = config.UPLOAD_TOKEN_SAFE_SECONDS
+        reset = pend = 0
+        for r in self.db.query("SELECT f.*, s.volume_uuid, s.root_relpath AS src_root FROM files f "
+                               "JOIN sources s ON s.id=f.source_id WHERE f.status='uploaded_bytes'"):
+            if r["upload_token"] and _iso_age(r["upload_token_at"]) < safe:
+                u = self._file_unit(dict(r))
+                if u:
+                    u.token, u.stage = r["upload_token"], "creating"
+                    u.create_tries = 1 if r["create_attempted_at"] else 0
+                    self._create_q.append(u)
+                    pend += 1
+                    continue
+            self.db.set_status(r["id"], "queued", upload_token=None, upload_token_at=None,
+                               create_attempted_at=None, session_url=None, bytes_sent=0)
+            reset += 1
+        for p in self.db.query("SELECT * FROM parts WHERE status='uploaded_bytes'"):
+            f = self.db.one("SELECT f.*, s.volume_uuid, s.root_relpath AS src_root FROM files f "
+                            "JOIN sources s ON s.id=f.source_id WHERE f.id=?", (p["file_id"],))
+            if f and p["upload_token"] and _iso_age(p["upload_token_at"]) < safe:
+                u = self._part_unit(dict(f), dict(p))
+                u.token, u.stage = p["upload_token"], "creating"
+                u.create_tries = 1 if p["create_attempted_at"] else 0
+                self._create_q.append(u)
+                pend += 1
+            else:
+                self._upd_part(p["id"], status="pending", upload_token=None, upload_token_at=None,
+                               create_attempted_at=None)
+                reset += 1
+        self._complete_parents()
+        if reset or pend:
+            self.db.event("recovered", f"Resuming: {pend} item(s) were uploaded but not yet added to the "
+                          f"library; {reset} upload(s) restart (their Google token expired).")
+
+    def _complete_parents(self) -> None:
+        """A split/re-encoded file is done when all its pieces are."""
+        for r in self.db.query(
+                "SELECT f.id FROM files f WHERE f.status='uploading' AND EXISTS (SELECT 1 FROM parts p "
+                "WHERE p.file_id=f.id) AND NOT EXISTS (SELECT 1 FROM parts p WHERE p.file_id=f.id AND "
+                "p.status NOT IN ('done','verified'))"):
+            ids = [x[0] for x in self.db.query("SELECT media_item_id FROM parts WHERE file_id=? "
+                                                "ORDER BY part_index", (r["id"],))]
+            with self.db.write():
+                self.db.set_status(r["id"], "uploaded_bytes")
+                f = self.db.one("SELECT flags FROM files WHERE id=?", (r["id"],))
+                flags = _add_flag(f["flags"] if f else "", "fixed_via_derivatives")
+                self.db.set_status(r["id"], "done", media_item_id=None, uploaded_at=now_iso(), flags=flags,
+                                   last_error=None, verify_note=f"{len(ids)} piece(s)")
+            self.stats["files_done"] += 1
+
+    def _expire_tokens(self) -> None:
+        """Tokens are valid for a day; if creation has been stuck that long, re-upload."""
+        now = time.monotonic()
+        if now - getattr(self, "_last_expire_check", 0) < 300:
+            return
+        self._last_expire_check = now
+        with self._lock:
+            keep: deque[Unit] = deque()
+            for u in self._create_q:
+                if u.token_at and time.time() - u.token_at > config.UPLOAD_TOKEN_SAFE_SECONDS:
+                    self._requeue(u, "upload token expired before it could be used")
+                else:
+                    keep.append(u)
+            self._create_q = keep
+
+    # ------------------------------------------------------------------ candidates
+    def _root(self, source_id: int) -> Any:
+        now = time.monotonic()
+        c = self._roots.get(source_id)
+        if c and now - c[0] < 10:
+            return c[1]
+        s = self.db.one("SELECT * FROM sources WHERE id=?", (source_id,))
+        root = scanner.source_root(self.db, s) if s else None
+        self._roots[source_id] = (now, root)
+        return root
+
+    def _connected_sources(self) -> list[int]:
+        return [r["id"] for r in self.db.query("SELECT id FROM sources WHERE enabled=1")
+                if self._root(r["id"]) is not None]
+
+    def _order_sql(self) -> str:
+        if self.settings.get("upload_order") == "by_folder":
+            return "f.source_id, f.relpath"
+        return "(f.media_kind='video'), f.size, f.id"
+
+    def _refill(self) -> bool:
+        """Load the next candidates into the in-memory queue. False if there is nothing to do."""
+        conn = self._connected_sources()
+        if not conn:
+            return False
+        busy = set(self._inflight) | {u.key for u in self._create_q} | self._skip
+        now = time.monotonic()
+        ids = ",".join(str(i) for i in conn)
+        out: list[Unit] = []
+        # 1) pieces of big videos already started
+        for r in self.db.query(
+                f"SELECT p.*, f.relpath AS f_relpath FROM parts p JOIN files f ON f.id=p.file_id "
+                f"JOIN sources s ON s.id=f.source_id WHERE p.status IN ('pending','uploading') "
+                f"AND f.status='uploading' AND s.enabled=1 AND f.source_id IN ({ids}) "
+                f"ORDER BY f.id, p.part_index LIMIT 50"):
+            if ("part", r["id"]) in busy or self._not_before.get(("part", r["id"]), 0) > now:
+                continue
+            f = self.db.one("SELECT f.*, s.volume_uuid, s.root_relpath AS src_root FROM files f "
+                            "JOIN sources s ON s.id=f.source_id WHERE f.id=?", (r["file_id"],))
+            if f:
+                out.append(self._part_unit(dict(f), dict(r)))
+        # 2) files
+        todo = planner.todo_where(self.settings, include_failed=False)
+        rows = self.db.query(
+            f"SELECT f.*, s.volume_uuid, s.root_relpath AS src_root FROM files f JOIN sources s "
+            f"ON s.id=f.source_id WHERE {planner.ACTIVE} AND {todo} AND f.status <> 'uploaded_bytes' "
+            f"AND f.source_id IN ({ids}) AND NOT EXISTS (SELECT 1 FROM parts p WHERE p.file_id=f.id "
+            f"AND f.status='uploading') "
+            f"ORDER BY (f.status='uploading') DESC, {self._order_sql()} LIMIT 400")
+        for r in rows:
+            k = ("file", r["id"])
+            if k in busy or self._not_before.get(k, 0) > now:
+                continue
+            u = self._file_unit(dict(r))
+            if u:
+                out.append(u)
+        with self._lock:
+            self._queue = deque(out)
+        return bool(out)
+
+    def _only_disconnected_left(self) -> bool:
+        conn = set(self._connected_sources())
+        todo = planner.todo_where(self.settings, include_failed=False)
+        for r in self.db.query(f"SELECT DISTINCT f.source_id FROM files f JOIN sources s ON s.id=f.source_id "
+                               f"WHERE {planner.ACTIVE} AND {todo}"):
+            if r["source_id"] not in conn:
+                return True
+        return False
+
+    def _file_unit(self, r: dict[str, Any]) -> Unit | None:
+        name = os.path.basename(r["relpath"])
+        return Unit("file", r["id"], r["id"], r["source_id"], r["relpath"], name, r["album_id"], r["status"],
+                    r, size=int(r["size"]))
+
+    def _part_unit(self, f: dict[str, Any], p: dict[str, Any]) -> Unit:
+        name = fixers.part_name(os.path.basename(f["relpath"]), p)
+        return Unit("part", p["id"], f["id"], f["source_id"], f["relpath"], name, f["album_id"], p["status"],
+                    f, part=p, size=int(p["size"] or 0), path=p["work_path"])
+
+    # ------------------------------------------------------------------ scheduling
+    def _schedule(self) -> bool:
+        started = False
+        if len(self._create_q) > 500:  # Google isn't taking items right now; don't pile up tokens
+            return False
+        while len(self._inflight) < max(1, self.concurrency) and not self._pause.is_set():
+            with self._lock:
+                if not self._queue:
+                    break
+                u = self._queue.popleft()
+            if u.key in self._inflight or self._not_before.get(u.key, 0) > time.monotonic():
+                continue
+            if self._root(u.source_id) is None:
+                continue
+            with self._lock:
+                self._inflight[u.key] = u
+            t = threading.Thread(target=self._work, args=(u,), name=f"up-{u.kind}-{u.id}", daemon=True)
+            self._workers[u.key] = t
+            t.start()
+            started = True
+        # forget finished worker threads
+        for k in [k for k, t in self._workers.items() if not t.is_alive()]:
+            self._workers.pop(k, None)
+        return started
+
+    # ------------------------------------------------------------------ worker
+    def _work(self, u: Unit) -> None:
+        try:
+            self._work_inner(u)
+        except Exception as e:  # never let a worker die silently
+            if self._abort.is_set():
+                log.info("Stopped during %s (%s)", u.label, type(e).__name__)
+                return
+            log.exception("Worker crashed on %s", u.label)
+            self._fail_attempt(u, f"internal error: {type(e).__name__}: {e}")
+        finally:
+            with self._lock:
+                self._inflight.pop(u.key, None)
+
+    def _work_inner(self, u: Unit) -> None:
+        root = self._root(u.source_id)
+        if root is None:
+            self._defer(u, 10)
+            return
+        src = str(root / u.relpath)
+        # The source must still be the file we scanned.
+        try:
+            st = os.stat(src)
+        except FileNotFoundError:
+            if self._drive_gone(u):
+                return
+            self._mark_changed(u, "file is no longer on the drive")
+            return
+        except OSError as e:
+            if self._drive_gone(u):
+                return
+            self._fail_attempt(u, f"cannot read file info: {e.strerror or e}", reason="unreadable")
+            return
+        fat = (self.db.scalar("SELECT fs_type FROM sources WHERE id=?", (u.source_id,)) or "").lower()
+        if st.st_size != int(u.row["size"]) or not scanner._same_mtime(
+                float(u.row["mtime"]), st.st_mtime, any(x in fat for x in ("fat", "msdos"))):
+            self._mark_changed(u, "file changed on the drive since the scan")
+            return
+
+        if u.kind == "file" and (u.row["status"] == "needs_fix"):
+            self._start_big_video(u, src)
+            return
+        if u.kind == "file" and not u.row.get("upload_path") and self._too_big(u):
+            self._skip.add(u.key)
+            self.db.event("too_big", f"{u.relpath}: over Google's size limit; not uploading it as is "
+                          "(rescan to re-check)", level="warning", file_id=u.id)
+            return
+        if u.kind == "file":
+            self._begin_file(u)
+        else:
+            self._upd_part(u.id, status="uploading", attempts=int(u.part["attempts"] or 0))
+
+        # What do we upload? the original, a date-fixed copy, or a video piece.
+        path = src
+        try:
+            if u.kind == "part":
+                u.stage = "preparing"
+                path = self._ensure_piece(u, src)
+            elif fixers.needs_date_fix(u.row, self.settings):
+                u.stage = "preparing"
+                path = self._ensure_date_copy(u, src)
+        except fixers.NeedSpace as e:
+            self._defer(u, 60, back_to_queue=True)
+            if not self._inflight or len(self._inflight) <= 1:
+                self._wait("space", 60, f"Waiting for disk space on this Mac: {e}")
+            return
+        except Cancelled:
+            self._paused_out(u)
+            return
+        except fixers.FixError as e:
+            if u.kind == "part":
+                self._fail_attempt(u, f"could not make the video piece: {e}", reason="fix_failed")
+                return
+            # Date fix failed: upload the original, note it.
+            log.warning("Date fix failed for %s: %s", u.relpath, e)
+            self.db.event("date_fix_failed", f"{u.relpath}: {e} - uploading the original", level="warning",
+                          file_id=u.file_id)
+            with self.db.write() as c:
+                c.execute("UPDATE files SET flags=?, upload_path=NULL WHERE id=?",
+                          (_add_flag(u.row["flags"], "date_fix_skipped"), u.id))
+            path = src
+        u.path = path
+        size = os.path.getsize(path)
+        u.size = size
+        u.stage = "uploading"
+        u.transfer = Transfer(last_progress=time.monotonic(), on_bytes=self._on_bytes)
+        try:
+            token = self._upload_bytes(u, path, size)
+        except Cancelled:
+            self._paused_out(u)
+            return
+        except _ChunkPause:
+            self._paused_out(u)
+            return
+        except SourceReadError as e:
+            if self._drive_gone(u):
+                return
+            self._fail_attempt(u, str(e), reason="unreadable")
+            return
+        except QuotaExhausted as e:
+            self._requeue_soft(u)
+            self._wait_quota(e.resume_at)
+            return
+        except AuthError as e:
+            self._requeue_soft(u)
+            self._on_auth_error(e)
+            return
+        except ApiError as e:
+            if self._abort.is_set():
+                self._paused_out(u)  # Stop pressed: not the file's fault
+                return
+            self._on_api_error(u, e)
+            return
+        # Got the token: persist it before anything else.
+        u.token, u.token_at, u.stage = token, time.time(), "creating"
+        with self.db.write():
+            if u.kind == "file":
+                self.db.set_status(u.id, "uploaded_bytes", upload_token=token, upload_token_at=now_iso(),
+                                   session_url=None, session_at=None, bytes_sent=size)
+            else:
+                self._upd_part(u.id, status="uploaded_bytes", upload_token=token, upload_token_at=now_iso(),
+                               session_url=None, session_at=None, bytes_sent=size)
+        with self._lock:
+            self.stats["bytes"] += size
+            self._create_q.append(u)
+            self._announced = None
+        self._last_progress = time.monotonic()
+
+    # -- upload bytes
+    def _upload_bytes(self, u: Unit, path: str, size: int) -> str:
+        if size <= config.RESUMABLE_THRESHOLD:
+            return self.client.upload_raw(path, size, u.name, u.transfer, self.throttle, self._abort)
+        return self._upload_resumable(u, path, size)
+
+    def _upload_resumable(self, u: Unit, path: str, size: int) -> str:
+        row = u.part if u.kind == "part" else u.row
+        session = row.get("session_url") if row else None
+        offset = 0
+        gran = 262144
+        if session and row.get("session_size") == size and \
+                _iso_age(row.get("session_at")) < config.RESUMABLE_SESSION_VALID_SECONDS - 3600:
+            try:
+                status, received, token = self.client.resumable_query(session)
+                if status == "final" and token:
+                    return token
+                if status == "active":
+                    offset = received
+                    log.info("Resuming %s at %s of %s", u.label, reports.human_bytes(offset),
+                             reports.human_bytes(size))
+                else:
+                    session = None
+            except ApiError as e:
+                if e.kind in ("not_found", "client"):
+                    session = None  # expired / unknown -> new session
+                else:
+                    raise
+        else:
+            session = None
+        if session is None:
+            session, gran = self.client.resumable_start(size, u.name)
+            offset = 0
+            self._save_session(u, session, size)
+        chunk = max(gran, self._chunk_bytes() // gran * gran)
+        u.transfer.sent = offset
+        while True:
+            if self._chunk_pause.is_set() and offset < size:
+                raise _ChunkPause()
+            length = min(chunk, size - offset)
+            final = offset + length >= size
+            try:
+                token = self.client.resumable_chunk(session, path, offset, length, final, u.transfer,
+                                                    self.throttle, self._abort)
+            except ApiError as e:
+                if e.kind == "client" and "offset" in str(e).lower():
+                    # Out of sync: ask Google where it is and carry on from there.
+                    _st, offset, tok = self.client.resumable_query(session)
+                    if tok:
+                        return tok
+                    continue
+                raise
+            if final:
+                assert token is not None
+                return token
+            offset += length
+            self._save_progress(u, offset)
+
+    def _chunk_bytes(self) -> int:
+        return int(self.settings.get("chunk_mb", 256)) * 1024 * 1024
+
+    def _save_session(self, u: Unit, url: str, size: int) -> None:
+        cols = {"session_url": url, "session_at": now_iso(), "session_size": size, "bytes_sent": 0}
+        if u.kind == "file":
+            self._upd_file(u.id, **cols)
+            u.row.update(cols)
+        else:
+            self._upd_part(u.id, **cols)
+            assert u.part is not None
+            u.part.update(cols)
+
+    def _save_progress(self, u: Unit, offset: int) -> None:
+        if u.kind == "file":
+            self._upd_file(u.id, bytes_sent=offset)
+        else:
+            self._upd_part(u.id, bytes_sent=offset)
+
+    # -- derived files
+    def _ensure_date_copy(self, u: Unit, src: str) -> str:
+        p = u.row.get("upload_path")
+        if p and os.path.exists(p):
+            return str(p)
+        copy = fixers.make_date_copy(u.row, src, self.settings, self._abort)
+        self._upd_file(u.id, upload_path=copy)
+        u.row["upload_path"] = copy
+        return copy
+
+    def _ensure_piece(self, u: Unit, src: str) -> str:
+        assert u.part is not None
+        p = u.part.get("work_path")
+        if p and os.path.exists(p) and u.part.get("size") == os.path.getsize(p):
+            return str(p)
+        with _piece_lock:  # one ffmpeg at a time: keeps disk use and CPU sane
+            path = fixers.make_part(u.row, u.part, src, self.settings, self._abort)
+        size = os.path.getsize(path)
+        # A different piece than a previous session was opened for -> that session is useless.
+        self._upd_part(u.id, work_path=path, size=size, session_url=None, session_at=None, bytes_sent=0)
+        u.part.update({"work_path": path, "size": size, "session_url": None})
+        return path
+
+    def _start_big_video(self, u: Unit, src: str) -> None:
+        action = u.row.get("fix_action") or self.settings.get("big_video_action", "split")
+        if action == "skip":
+            self._skip.add(u.key)
+            return
+        try:
+            n = fixers.plan_parts(self.db, u.row, src, action)
+        except fixers.FixError as e:
+            self._skip.add(u.key)
+            self.db.event("fix_unavailable", f"{u.relpath}: {e}", level="warning", file_id=u.id)
+            return
+        with self.db.write():
+            self.db.set_status(u.id, "queued", reason="too_big_video", fix_action=action)
+            self.db.set_status(u.id, "uploading", reason="too_big_video")
+        self.db.event("video_fix", f"{u.relpath}: {'splitting into ' + str(n) + ' pieces' if action == 'split' else 're-encoding to HEVC'}",
+                      file_id=u.id)
+
+    def _too_big(self, u: Unit) -> bool:
+        size = int(u.row["size"])
+        if u.row.get("media_kind") == "video":
+            return size > config.MAX_VIDEO_BYTES
+        return size > config.MAX_PHOTO_BYTES
+
+    # -- state helpers
+    def _begin_file(self, u: Unit) -> None:
+        with self.db.write():
+            if u.row["status"] in ("ready", "failed"):
+                self.db.set_status(u.id, "queued", reason=None)
+            if u.row["status"] != "uploading":
+                self.db.set_status(u.id, "uploading", run_id=self.run_id)
+            else:
+                self._upd_file(u.id, run_id=self.run_id)
+        u.row["status"] = "uploading"
+
+    def _upd_file(self, fid: int, **cols: Any) -> None:
+        sets = ", ".join(f"{k}=?" for k in cols)
+        with self.db.write() as c:
+            c.execute(f"UPDATE files SET {sets} WHERE id=?", (*cols.values(), fid))
+
+    def _upd_part(self, pid: int, **cols: Any) -> None:
+        sets = ", ".join(f"{k}=?" for k in cols)
+        with self.db.write() as c:
+            c.execute(f"UPDATE parts SET {sets} WHERE id=?", (*cols.values(), pid))
+
+    def _defer(self, u: Unit, seconds: float, back_to_queue: bool = False) -> None:
+        self._not_before[u.key] = time.monotonic() + seconds
+
+    def _paused_out(self, u: Unit) -> None:
+        """Pause/Stop hit while working on u. Resumable sessions keep their place in the ledger."""
+        log.info("Paused/stopped during %s", u.label)
+
+    def _requeue_soft(self, u: Unit) -> None:
+        self._defer(u, 5)
+
+    def _requeue(self, u: Unit, why: str) -> None:
+        """Start this unit again from scratch (new upload)."""
+        log.info("Re-uploading %s: %s", u.label, why)
+        if u.kind == "file":
+            with self.db.write():
+                st = self.db.scalar("SELECT status FROM files WHERE id=?", (u.id,))
+                if st == "uploaded_bytes":
+                    self.db.set_status(u.id, "queued", upload_token=None, upload_token_at=None,
+                                       create_attempted_at=None, session_url=None, bytes_sent=0)
+        else:
+            self._upd_part(u.id, status="pending", upload_token=None, upload_token_at=None,
+                           create_attempted_at=None, session_url=None, bytes_sent=0)
+
+    def _mark_changed(self, u: Unit, why: str) -> None:
+        self._skip.add(u.key)
+        self._skip.add(("file", u.file_id))
+        self.db.event("changed_on_drive", f"{u.relpath}: {why}. Scan again to pick up the change.",
+                      level="warning", file_id=u.file_id)
+        with self.db.write() as c:
+            st = self.db.scalar("SELECT status FROM files WHERE id=?", (u.file_id,))
+            back = "needs_fix" if u.row.get("reason") == "too_big_video" else "ready"
+            if st in ("uploading", "ready", "needs_fix"):
+                if st != "queued":
+                    self.db.set_status(u.file_id, "queued", reason=u.row.get("reason"))
+                st = "queued"
+            if st == "queued":
+                self.db.set_status(u.file_id, back, reason=u.row.get("reason") if back == "needs_fix" else None,
+                                   last_error=why)
+                c.execute("DELETE FROM parts WHERE file_id=? AND status IN ('pending','failed','uploading')",
+                          (u.file_id,))
+
+    def _drive_gone(self, u: Unit) -> bool:
+        self._roots.pop(u.source_id, None)
+        if self._root(u.source_id) is None:
+            self._defer(u, 10)
+            self._wait("drive", 10, "The drive was disconnected. Reconnect it and the upload continues "
+                       "automatically.")
+            return True
+        return False
+
+    def _fail_attempt(self, u: Unit, error: str, reason: str = "upload_failed",
+                      retry_after: float | None = None, cap: int | None = None) -> None:
+        maxa = int(self.settings.get("max_attempts", 8))
+        if cap is not None:
+            maxa = min(maxa, cap)
+        self._note_error()
+        if u.kind == "file":
+            attempts = int(self.db.scalar("SELECT attempts FROM files WHERE id=?", (u.id,)) or 0) + 1
+            with self.db.write():
+                st = self.db.scalar("SELECT status FROM files WHERE id=?", (u.id,))
+                if attempts >= maxa:
+                    if st in ("uploaded_bytes", "ready", "needs_fix"):
+                        self.db.set_status(u.id, "queued")
+                    self.db.set_status(u.id, "failed", reason=reason, attempts=attempts, last_error=error[:500],
+                                       upload_token=None, session_url=None)
+                    self.stats["files_failed"] += 1
+                else:
+                    if st in ("uploading", "uploaded_bytes"):
+                        self.db.set_status(u.id, "queued", reason=None, attempts=attempts,
+                                           last_error=error[:500])
+                    else:
+                        self._upd_file(u.id, attempts=attempts, last_error=error[:500])
+        else:
+            attempts = int(self.db.scalar("SELECT attempts FROM parts WHERE id=?", (u.id,)) or 0) + 1
+            if attempts >= maxa:
+                self._upd_part(u.id, status="failed", attempts=attempts, last_error=error[:500])
+                with self.db.write():
+                    st = self.db.scalar("SELECT status FROM files WHERE id=?", (u.file_id,))
+                    if st == "uploading":
+                        self.db.set_status(u.file_id, "failed", reason=reason,
+                                           last_error=f"piece {u.part['part_index']}: {error}"[:500])
+                        self.stats["files_failed"] += 1
+            else:
+                self._upd_part(u.id, status="pending", attempts=attempts, last_error=error[:500])
+        log.warning("Attempt %d/%d failed for %s: %s", attempts, maxa, u.label, error)
+        if attempts < maxa:
+            self._defer(u, backoff_seconds(attempts, retry_after))
+        else:
+            self._skip.add(u.key)
+            self.db.event("file_failed", f"{u.label}: {error}", level="error", file_id=u.file_id)
+
+    def _note_error(self) -> None:
+        now = time.monotonic()
+        self._recent_errors.append(now)
+        self._window["errors"] += 1
+        self.stats["errors"] += 1
+        hour = [t for t in self._recent_errors if now - t < 3600]
+        if len(hour) >= 50 and now - self._error_notified > 3600:
+            self._error_notified = now
+            self.notify("errors", "Photo Mover: many errors", f"{len(hour)} upload errors in the last hour. "
+                        "Uploads continue; see the timeline for details.")
+
+    def _on_auth_error(self, e: AuthError) -> None:
+        if e.kind == "network":
+            self._wait("network", 15, "Can't reach Google (network); retrying")
+        else:
+            self._wait("auth", 30, f"{e}")
+
+    def _on_api_error(self, u: Unit, e: ApiError) -> None:
+        if e.kind == "quota":
+            self._requeue_soft(u)
+            self._wait_quota(self.quota.mark_exhausted())
+            return
+        if e.kind == "auth":
+            self._requeue_soft(u)
+            self._wait("auth", 30, "Google sign-in stopped working. Sign in again in Setup.")
+            return
+        if e.kind in ("permission", "not_enabled"):
+            self._requeue_soft(u)
+            self._wait("blocked", 300, f"Google refused the upload ({e.args[0][:200]}). Check SETUP.md "
+                       "(Photos turned on for the account? Library API enabled?), then press Resume.")
+            return
+        if e.kind in ("network", "timeout"):
+            if not self.client.probe_internet():
+                self._requeue_soft(u)
+                self._wait("network", 15, "The internet connection dropped. Continuing automatically "
+                           "when it's back.")
+                return
+        if e.kind == "rate":
+            self.concurrency = max(1, self.concurrency - 1)
+        if e.kind == "not_found":
+            # Resumable session gone: clear it, start again (not the file's fault).
+            if u.kind == "file":
+                self._upd_file(u.id, session_url=None, bytes_sent=0)
+            else:
+                self._upd_part(u.id, session_url=None, bytes_sent=0)
+            self._defer(u, 2)
+            return
+        if e.retryable:
+            self._fail_attempt(u, str(e), retry_after=e.retry_after)
+            return
+        # client errors: Google rejected the bytes themselves
+        self._fail_attempt(u, str(e), reason="rejected_by_google")
+
+    # ------------------------------------------------------------------ batchCreate
+    def _create_running(self) -> bool:
+        return self._create_thread is not None and self._create_thread.is_alive()
+
+    def _maybe_flush_creates(self) -> None:
+        with self._lock:
+            if not self._create_q or self._create_running():
+                return
+            by_album: dict[Any, int] = {}
+            for u in self._create_q:
+                by_album[u.album_id] = by_album.get(u.album_id, 0) + 1
+            oldest = min((u.token_at for u in self._create_q if u.token_at), default=time.time())
+        full = any(n >= config.BATCH_CREATE_MAX_ITEMS for n in by_album.values())
+        idle = not self._inflight and not self._queue
+        if full or time.time() - oldest > 20 or idle or self._pause.is_set():
+            self._flush_creates(force=True)
+
+    def _flush_creates(self, force: bool = False, final: bool = False) -> None:
+        if self._create_running():
+            if final:
+                self._create_thread.join(timeout=600)  # type: ignore[union-attr]
+            else:
+                return
+        if not self._create_q:
+            return
+        if self._waiting and self._waiting[0] in ("auth", "blocked"):
+            return
+        if self._waiting and self._waiting[0] == "quota" and self.quota.remaining(0) == 0:
+            return  # truly out for today (uploads stop early, so creates normally still have room)
+        t = threading.Thread(target=self._create_worker, name="batch-create", daemon=True)
+        self._create_thread = t
+        t.start()
+        if final:
+            t.join(timeout=600)
+
+    def _create_worker(self) -> None:
+        try:
+            while True:
+                with self._lock:
+                    if not self._create_q:
+                        return
+                    album = self._create_q[0].album_id
+                    batch = [u for u in self._create_q if u.album_id == album][: config.BATCH_CREATE_MAX_ITEMS]
+                    for u in batch:
+                        self._create_q.remove(u)
+                ok = self._create_batch(album, batch)
+                if not ok:
+                    return
+        except Exception:
+            log.exception("batchCreate worker crashed")
+
+    def _album_google_id(self, album_id: int | None) -> str | None:
+        if album_id is None or self.settings.get("album_mode") == "flat":
+            return None
+        a = self.db.one("SELECT * FROM albums WHERE id=?", (album_id,))
+        if a is None:
+            return None
+        if a["google_album_id"]:
+            return str(a["google_album_id"])
+        gid = self.client.create_album(a["title"])
+        with self.db.write() as c:
+            c.execute("UPDATE albums SET google_album_id=?, created_at=?, last_error=NULL WHERE id=?",
+                      (gid, now_iso(), album_id))
+        self.db.event("album_created", f"Album created: {a['title']}")
+        return gid
+
+    def _create_batch(self, album_id: int | None, batch: list[Unit]) -> bool:
+        """Returns False when creation should stop for now (quota/auth/network)."""
+        try:
+            gid = self._album_google_id(album_id)
+        except (ApiError, QuotaExhausted, AuthError) as e:
+            if isinstance(e, ApiError) and e.kind == "client":
+                # Album can't be made (e.g. bad title): upload without an album rather than fail.
+                with self.db.write() as c:
+                    c.execute("UPDATE albums SET last_error=? WHERE id=?", (str(e)[:300], album_id))
+                self.db.event("album_failed", f"Could not create album {album_id}: {e}; adding items without it",
+                              level="warning")
+                gid = None
+            else:
+                self._put_back(batch)
+                self._create_error(e)
+                return False
+        retry_ids = {u.key for u in batch if u.create_tries > 0}
+        stamp = now_iso()
+        with self.db.write() as c:
+            for u in batch:
+                tbl = "files" if u.kind == "file" else "parts"
+                c.execute(f"UPDATE {tbl} SET create_attempted_at=? WHERE id=?", (stamp, u.id))
+        for u in batch:
+            u.create_tries += 1
+        try:
+            results = self.client.batch_create([(u.token or "", u.name) for u in batch], gid)
+        except (ApiError, QuotaExhausted, AuthError) as e:
+            self._put_back(batch)
+            self._create_error(e)
+            return False
+        done_entries = []
+        for u, r in zip(batch, results, strict=True):
+            if r.ok and r.media_item_id:
+                self._mark_done(u, r.media_item_id)
+                done_entries.append(self._journal_entry(u, r.media_item_id))
+            else:
+                msg = f"Google could not add the item: {r.message or 'unknown reason'}"
+                if u.key in retry_ids:
+                    # The previous call's reply was lost: Google may have created it then (the token
+                    # is now spent). Upload again rather than risk a missing photo; flag it.
+                    self._flag(u, "create_unconfirmed")
+                self._requeue(u, msg)
+                # Counted in the ledger, so a file Google keeps rejecting gives up after a few tries.
+                self._fail_attempt(u, msg, reason="rejected_by_google", cap=MAX_CREATE_TRIES)
+        journal.append(done_entries, self.journal_path)
+        self._last_progress = time.monotonic()
+        self._complete_parents()
+        return True
+
+    def _put_back(self, batch: list[Unit]) -> None:
+        with self._lock:
+            for u in reversed(batch):
+                self._create_q.appendleft(u)
+
+    def _create_error(self, e: Exception) -> None:
+        if isinstance(e, QuotaExhausted):
+            self._wait_quota(e.resume_at)
+        elif isinstance(e, AuthError):
+            self._on_auth_error(e)
+        elif isinstance(e, ApiError):
+            if e.kind == "quota":
+                self._wait_quota(self.quota.mark_exhausted())
+            elif e.kind == "auth":
+                self._wait("auth", 30, "Google sign-in stopped working. Sign in again in Setup.")
+            elif e.kind in ("permission", "not_enabled"):
+                self._wait("blocked", 300, f"Google refused to add items ({e.args[0][:200]}). Press Resume "
+                           "after fixing it.")
+            else:
+                self._note_error()
+                log.warning("batchCreate failed (%s); will retry", e)
+                time.sleep(min(60.0, backoff_seconds(2, e.retry_after)))
+
+    def _mark_done(self, u: Unit, media_id: str) -> None:
+        with self.db.write():
+            if u.kind == "file":
+                self.db.set_status(u.id, "done", reason=None, media_item_id=media_id, uploaded_at=now_iso(),
+                                   upload_token=None, session_url=None, last_error=None)
+            else:
+                self._upd_part(u.id, status="done", media_item_id=media_id, uploaded_at=now_iso(),
+                               upload_token=None, session_url=None, last_error=None)
+        if u.kind == "file":
+            self.stats["files_done"] += 1
+            if u.row.get("upload_path"):
+                fixers.remove_work_file(u.row["upload_path"], self.settings)
+                self._upd_file(u.id, upload_path=None, flags=_add_flag(u.row["flags"], "date_fixed"))
+        else:
+            self.stats["pieces_done"] += 1
+            if u.part and u.part.get("work_path"):
+                fixers.remove_work_file(u.part["work_path"], self.settings)
+                self._upd_part(u.id, work_path=None)
+
+    def _flag(self, u: Unit, flag: str) -> None:
+        cur = self.db.scalar("SELECT flags FROM files WHERE id=?", (u.file_id,)) or ""
+        self._upd_file(u.file_id, flags=_add_flag(cur, flag))
+
+    def _journal_entry(self, u: Unit, media_id: str) -> dict[str, Any]:
+        e: dict[str, Any] = {"file_id": u.file_id, "volume_uuid": u.row.get("volume_uuid"),
+                             "root_relpath": u.row.get("src_root"), "relpath": u.relpath,
+                             "size": u.row.get("size"), "hash": u.row.get("hash"), "media_item_id": media_id}
+        if u.part:
+            e.update({"part_index": u.part["part_index"], "part_kind": u.part["kind"]})
+        return e
+
+    # ------------------------------------------------------------------ speed, watchdog, adaptivity
+    def _sent_total(self) -> int:
+        return self._moved
+
+    def _on_bytes(self, n: int) -> None:
+        self._moved += n  # (GIL-atomic enough for a speed gauge)
+
+    def _sample_speed(self) -> None:
+        now = time.monotonic()
+        if self._speed_samples and now - self._speed_samples[-1][0] < 1.0:
+            return
+        self._speed_samples.append((now, self._sent_total()))
+
+    def speed(self) -> float:
+        s = [x for x in self._speed_samples if time.monotonic() - x[0] <= 30]
+        if len(s) < 2:
+            return 0.0
+        dt_s = s[-1][0] - s[0][0]
+        return max(0.0, (s[-1][1] - s[0][1]) / dt_s) if dt_s > 0 else 0.0
+
+    def _update_rate(self) -> None:
+        s = self.settings
+        limit = float(s.get("bandwidth_limit_mbps") or 0) * 1024 * 1024
+        if limit and s.get("night_full_speed", True) and _in_window(dt.datetime.now().time(),
+                                                                      str(s.get("night_start", "22:00")),
+                                                                      str(s.get("night_end", "07:00"))):
+            limit = 0
+        if limit != self.throttle.rate:
+            self.throttle.set_rate(limit)
+
+    def _watchdog(self) -> None:
+        with self._lock:
+            transfers = [u.transfer for u in self._inflight.values() if u.stage == "uploading"]
+        if not transfers:
+            self._last_progress = time.monotonic()
+            return
+        last = max([self._last_progress] + [t.last_progress for t in transfers])
+        if time.monotonic() - last > self.stall_seconds:
+            mins = int(self.stall_seconds // 60)
+            self.db.event("stalled", f"No upload progress for {mins} min; reconnecting", level="warning")
+            self.notify("stalled", "Photo Mover", f"Uploads stalled for {mins} minutes; reconnecting automatically.")
+            self.client.reset_connections()
+            self._last_progress = time.monotonic()
+
+    def _adapt(self) -> None:
+        if not self.settings.get("concurrency_auto", True):
+            self.concurrency = int(self.settings.get("concurrency") or config.CONCURRENCY_START)
+            return
+        w = self._window
+        now = time.monotonic()
+        sent = self._sent_total()
+        rate = (sent - w["bytes0"]) / max(1.0, now - w["t0"])
+        errors = w["errors"]
+        old = self.concurrency
+        if errors >= 2:
+            self.concurrency = max(1, self.concurrency - 1)
+        elif len(self._inflight) >= self.concurrency and rate > w["prev_rate"] * 1.05 \
+                and self.concurrency < config.CONCURRENCY_MAX and self.throttle.rate == 0:
+            self.concurrency += 1
+        if old != self.concurrency:
+            log.info("Concurrency %d -> %d (%.1f MB/s, %d errors)", old, self.concurrency, rate / 1e6, errors)
+        self._window = {"t0": now, "bytes0": sent, "errors": 0, "prev_rate": rate}
+
+    # ------------------------------------------------------------------ snapshot for the UI
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            inflight = [{"name": u.name, "path": u.label, "size": u.size, "sent": u.transfer.sent,
+                         "stage": u.stage} for u in self._inflight.values()]
+            pending = len(self._create_q)
+        sp = self.speed()
+        return {
+            "running": self.running, "phase": self.phase, "message": self.message, "resume_at": self.resume_at,
+            "run_id": self.run_id, "started_at": self.started_at, "concurrency": self.concurrency,
+            "auto": bool(self.settings.get("concurrency_auto", True)), "limit_bps": self.throttle.rate,
+            "speed_bps": sp, "inflight": inflight, "pending_creates": pending, "session": dict(self.stats),
+            "quota": self.quota.snapshot(), "kept_awake": self.awake.active,
+        }
+
+
+class _ChunkPause(Exception):
+    pass
+
+
+_piece_lock = threading.Lock()
+
+
+def _add_flag(flags: str | None, flag: str) -> str:
+    cur = [f for f in (flags or "").split(",") if f]
+    if flag not in cur:
+        cur.append(flag)
+    return ",".join(cur)
+
+
+def _in_window(now: dt.time, start: str, end: str) -> bool:
+    try:
+        s = dt.time.fromisoformat(start)
+        e = dt.time.fromisoformat(end)
+    except ValueError:
+        return False
+    if s <= e:
+        return s <= now < e
+    return now >= s or now < e
+
+
+def eta_seconds(remaining_bytes: int, speed_bps: float) -> float | None:
+    if speed_bps <= 0:
+        return None
+    return remaining_bytes / speed_bps
+
+
+def progress_numbers(db: Database) -> dict[str, Any]:
+    """Overall progress by bytes for the big bar (all runs, whole library)."""
+    s = reports.summary(db)
+    up, rem = s["uploaded"], s["remaining"]
+    nf = s["needs_fix"]
+    total = up["bytes"] + rem["bytes"] + nf["bytes"]
+    pct = (100.0 * up["bytes"] / total) if total else 0.0
+    return {"uploaded_bytes": up["bytes"], "uploaded_files": up["count"], "remaining_bytes": rem["bytes"] + nf["bytes"],
+            "remaining_files": rem["count"] + nf["count"], "total_bytes": total,
+            "percent": round(pct, 2) if total else 0.0, "done": total > 0 and rem["count"] == 0}
+

@@ -12,14 +12,16 @@
   <span id="pill" class="pill">Starting…</span>
   <nav id="nav">
     <button data-screen="overview" class="active">Overview</button>
+    <button data-screen="setup">Google account</button>
     <button data-screen="sources">Sources</button>
+    <button data-screen="plan">Plan &amp; checklist</button>
     <button data-screen="report">Pre-flight report</button>
     <button data-screen="timeline">Timeline</button>
     <button data-screen="settings">Settings</button>
     <button data-screen="help">Help &amp; diagnostics</button>
   </nav>
   <span class="spacer"></span>
-  <span id="account" class="account">Google: not connected yet</span>
+  <span id="account" class="account">Google: not signed in</span>
   <button class="b" id="quit" title="Stop Photo Mover (progress is saved)">Quit</button>
 </header>
 
@@ -38,14 +40,31 @@
     </div>
 
     <div class="tiles">
-      <div class="tile"><div class="n" id="t-ready">—</div><div class="l">Ready to upload</div><div class="l" id="t-ready-b"></div></div>
-      <div class="tile"><div class="n" id="t-uploaded">—</div><div class="l">Uploaded</div><div class="l" id="t-uploaded-b"></div></div>
+      <div class="tile"><div class="n" id="t-ready">—</div><div class="l">Remaining</div><div class="l" id="t-ready-b"></div></div>
+      <div class="tile green"><div class="n" id="t-uploaded">—</div><div class="l">Uploaded</div><div class="l" id="t-uploaded-b"></div></div>
       <div class="tile"><div class="n" id="t-dupes">—</div><div class="l">Duplicates skipped</div><div class="l" id="t-dupes-b"></div></div>
       <div class="tile red"><div class="n" id="t-wont">—</div><div class="l">Won't upload</div><div class="l" id="t-wont-b"></div></div>
     </div>
 
+    <div id="upload-box" class="hidden">
+      <div class="muted small" id="up-msg"></div>
+      <div class="list" id="inflight"></div>
+      <div class="muted small" id="up-quota"></div>
+    </div>
+
+    <div id="verify-banner" class="hidden"></div>
+
     <div class="btns">
-      <button class="b primary" id="btn-scan">Scan drive</button>
+      <button class="b primary" id="btn-upload">Start upload</button>
+      <button class="b hidden" id="btn-pause">Pause</button>
+      <button class="b primary hidden" id="btn-resume">Resume</button>
+      <button class="b danger hidden" id="btn-upstop">Stop upload</button>
+      <select id="speed-sel" class="hidden" title="Upload speed limit">
+        <option value="0">Full speed</option><option value="1">1 MB/s</option><option value="2">2 MB/s</option>
+        <option value="5">5 MB/s</option><option value="10">10 MB/s</option><option value="25">25 MB/s</option>
+      </select>
+      <button class="b" id="btn-verify">Verify in Google Photos</button>
+      <button class="b" id="btn-scan">Scan drive</button>
       <button class="b danger hidden" id="btn-stop">Stop</button>
       <button class="b" id="btn-add">Add folders…</button>
       <button class="b" id="btn-export">Export report</button>
@@ -56,10 +75,80 @@
     <div id="reason-chips"></div>
     <div class="list" id="wont-list"><div class="row muted">Nothing yet — scan a drive first.</div></div>
     <div class="btns"><button class="b" id="btn-see-all">See all</button>
-      <button class="b" disabled title="Available in Milestone 4">Fix big videos</button></div>
+      <button class="b" id="btn-fixvid">Fix big videos…</button></div>
+    <div id="fixvid-box" class="hidden opt-box">
+      <p><b>Videos over 10 GB</b> can't go to Google Photos as they are. Choose what Photo Mover should do. The
+        original on your drive is never changed — the new pieces are made on this Mac, uploaded, then deleted.</p>
+      <label class="opt"><input type="radio" name="fixvid" value="split"><span><b>Split into pieces</b> (recommended)<br>
+        <span class="muted small">Cut into parts under 10 GB with no quality loss. They appear in Google Photos as
+        “Part 1 of 3”, “Part 2 of 3”…</span></span></label>
+      <label class="opt"><input type="radio" name="fixvid" value="reencode"><span><b>Shrink (re-encode)</b><br>
+        <span class="muted small">One smaller video (HEVC). Slow, and a little quality loss.</span></span></label>
+      <label class="opt"><input type="radio" name="fixvid" value="skip"><span><b>Skip them</b><br>
+        <span class="muted small">Leave them listed under “Won't upload”.</span></span></label>
+      <div class="btns"><button class="b primary" id="btn-fixvid-save">Save choice</button>
+        <span class="small muted" id="fixvid-note"></span></div>
+    </div>
 
     <h2>Notes on files that will upload</h2>
     <div class="list" id="flags-list"><div class="row muted">—</div></div>
+  </section>
+
+
+  <!-- ============================================================ SETUP (Google account) -->
+  <section class="screen" id="screen-setup">
+    <h2>1. Google client file</h2>
+    <p class="muted">Photo Mover needs a small file from Google Cloud (a “Desktop app” OAuth client) to be allowed to
+      upload. SETUP.md explains exactly how to make it (about 10 minutes, once).</p>
+    <div class="list" id="client-status"></div>
+    <div class="btns"><input type="file" id="client-file" accept=".json,application/json">
+      <button class="b" id="btn-client-save">Use this file</button></div>
+
+    <h2>2. Sign in to Google</h2>
+    <div class="list" id="signin-status"></div>
+    <div class="btns">
+      <button class="b primary" id="btn-signin">Sign in with Google…</button>
+      <button class="b danger" id="btn-signout">Sign out</button>
+      <span class="muted small" id="signin-note"></span>
+    </div>
+
+    <h2>3. Confirm the account</h2>
+    <div id="confirm-box" class="opt-box">
+      <p class="muted" id="confirm-text">Sign in first.</p>
+      <label class="opt hidden" id="confirm-label"><input type="checkbox" id="confirm-check">
+        <span>Yes — upload everything to <b id="confirm-email"></b></span></label>
+      <div class="btns"><button class="b primary" id="btn-confirm" disabled>Confirm account</button></div>
+    </div>
+
+    <h2>4. Test the connection</h2>
+    <p class="muted">Checks sign-in, that Google Photos accepts uploads for this account, and free storage. Uses 1 of
+      the 10,000 daily Google requests.</p>
+    <div class="btns"><button class="b" id="btn-conntest">Test connection</button></div>
+    <div class="list hidden" id="conntest"></div>
+  </section>
+
+  <!-- ============================================================ PLAN -->
+  <section class="screen" id="screen-plan">
+    <h2>Dry run</h2>
+    <p class="muted">Works out albums, how many Google requests the upload needs (Google allows 10,000 a day), how long
+      it will take, and whether there is enough Google storage. Nothing is uploaded except a short speed test of
+      random data (never saved as a photo).</p>
+    <div class="btns"><button class="b primary" id="btn-plan">Run dry run</button>
+      <label class="small"><input type="checkbox" id="plan-speed" checked> include speed test</label></div>
+    <div id="plan-out" class="muted">No dry run yet.</div>
+
+    <h2>Albums <span class="muted small" id="album-count"></span></h2>
+    <div class="list" id="album-list"><div class="row muted">Run a dry run to see the albums.</div></div>
+
+    <h2>Before you start</h2>
+    <div class="btns"><button class="b" id="btn-checklist">Check again</button></div>
+    <div class="list" id="checklist"><div class="row muted">—</div></div>
+    <label class="opt"><input type="checkbox" id="set-pmset-quick">
+      <span><b>Stop the drive from going to sleep during the upload</b><br><span class="muted small">Changes the Mac's
+      “disksleep” power setting (asks for the Mac password) and puts it back afterwards. Usually not needed:
+      Photo Mover already keeps the Mac and disks awake while it runs.</span></span></label>
+    <div class="btns"><button class="b primary" id="btn-upload2">Start upload</button>
+      <button class="b hidden" id="btn-pmset-restore">Restore disk-sleep setting</button></div>
   </section>
 
   <!-- ============================================================ SOURCES -->
@@ -101,26 +190,69 @@
 
   <!-- ============================================================ TIMELINE -->
   <section class="screen" id="screen-timeline">
+    <h2>Upload runs</h2>
+    <table class="t" id="runs"><thead><tr><th>Started</th><th>Type</th><th>Result</th><th class="num">Files</th><th class="num">Uploaded</th></tr></thead><tbody></tbody></table>
     <h2>Event timeline</h2>
     <div class="list" id="timeline"></div>
   </section>
 
   <!-- ============================================================ SETTINGS -->
   <section class="screen" id="screen-settings">
-    <h2>Settings</h2>
-    <label class="opt"><input type="checkbox" id="set-hash-all">
+    <h2>Scanning</h2>
+    <label class="opt"><input type="checkbox" data-set="hash_all_files">
       <span><b>Fingerprint every file</b><br><span class="muted small">Off (recommended): only files that share a
       size with another file are fingerprinted. That finds exactly the same duplicates while reading far less of
       the drive.</span></span></label>
-    <label class="opt"><input type="checkbox" id="set-mtime">
+    <label class="opt"><input type="checkbox" data-set="use_mtime_fallback">
       <span><b>Use "date modified" when a file has no capture date</b><br><span class="muted small">Off: such files
       are listed under "No capture date" so you can decide.</span></span></label>
     <label class="opt"><span style="min-width:18px"></span>
-      <span><b>Minimum photo size (pixels)</b> <input type="number" id="set-mindim" min="0" max="10000" style="width:90px"><br>
+      <span><b>Minimum photo size (pixels)</b> <input type="number" data-set="min_dimension" min="0" max="10000" style="width:90px"><br>
       <span class="muted small">Google Photos requires photos larger than 256 × 256. Set 0 to never skip small photos.</span></span></label>
-    <div class="btns"><button class="b primary" id="btn-save-settings">Save settings</button>
+
+    <h2>Albums &amp; order</h2>
+    <label class="opt"><span class="lbl">Albums</span><span><select data-set="album_mode">
+      <option value="folders">One album per folder (recommended)</option><option value="flat">No albums</option></select></span></label>
+    <label class="opt"><span class="lbl">Upload order</span><span><select data-set="upload_order">
+      <option value="small_first">Photos first, small to large, then videos</option>
+      <option value="by_folder">Folder by folder</option></select></span></label>
+
+    <h2>Speed</h2>
+    <label class="opt"><input type="checkbox" data-set="concurrency_auto"><span><b>Adjust parallel uploads automatically</b>
+      <br><span class="muted small">Otherwise always use:</span> <input type="number" data-set="concurrency" min="1" max="12" style="width:70px"> uploads at once</span></label>
+    <label class="opt"><span class="lbl">Daytime speed limit</span><span><input type="number" data-set="bandwidth_limit_mbps" min="0" style="width:90px"> MB/s
+      <span class="muted small">(0 = no limit)</span></span></label>
+    <label class="opt"><input type="checkbox" data-set="night_full_speed"><span><b>Full speed at night</b> from
+      <input type="text" data-set="night_start" class="tm"> to <input type="text" data-set="night_end" class="tm"></span></label>
+    <label class="opt"><span class="lbl">Google requests per day</span><span><input type="number" data-set="daily_request_limit" min="100" style="width:110px">
+      <br><span class="muted small">10,000 unless Google approved a higher limit for your project (SETUP.md step 6).</span></span></label>
+    <label class="opt"><span class="lbl">Tries per file</span><span><input type="number" data-set="max_attempts" min="1" max="50" style="width:70px"></span></label>
+
+    <h2>Fixes</h2>
+    <label class="opt"><span class="lbl">Missing dates</span><span><select data-set="date_fix">
+      <option value="fix">Write the date into a copy (recommended)</option><option value="as_is">Upload as is</option></select>
+      <br><span class="muted small">For photos whose date came from the file or folder name. The original on the drive is never touched.</span></span></label>
+    <label class="opt"><input type="checkbox" data-set="write_year_only_dates"><span><b>Also fix year-only / month-only dates</b>
+      <br><span class="muted small">e.g. folder “2009” → 1 January 2009, 12:00.</span></span></label>
+    <label class="opt"><span class="lbl">Videos over 10 GB</span><span><select data-set="big_video_action">
+      <option value="split">Split into pieces</option><option value="reencode">Shrink (re-encode)</option><option value="skip">Skip</option></select></span></label>
+    <label class="opt"><span class="lbl">Work folder</span><span><input type="text" data-set="work_dir" placeholder="~/PhotoMover/work (default)">
+      <br><span class="muted small">Temporary copies go here, on this Mac. Max size <input type="number" data-set="work_dir_max_gb" min="2" style="width:80px"> GB,
+      always keep <input type="number" data-set="min_free_gb" min="1" style="width:70px"> GB free.</span></span></label>
+
+    <h2>Notifications</h2>
+    <label class="opt"><input type="checkbox" data-set="notify_mac"><span><b>Mac notifications</b> when the upload finishes or needs attention</span></label>
+    <label class="opt"><span class="lbl">Phone (ntfy)</span><span><input type="text" data-set="ntfy_topic" placeholder="a long random topic name">
+      <br><span class="muted small">Install the free “ntfy” app, subscribe to the same topic. Messages never contain file names.</span></span></label>
+    <div class="btns"><button class="b" id="btn-notify-test">Send test notification</button></div>
+
+    <h2>Account</h2>
+    <label class="opt"><span class="lbl">Expected domain</span><span><input type="text" data-set="expected_domain">
+      <br><span class="muted small">Warns if you sign in with an account outside this domain.</span></span></label>
+    <label class="opt"><input type="checkbox" data-set="pmset_disksleep"><span><b>Change the disk-sleep power setting during uploads</b></span></label>
+
+    <div class="btns sticky-save"><button class="b primary" id="btn-save-settings">Save settings</button>
       <span class="muted small" id="settings-note"></span></div>
-    <p class="muted small">Upload speed, bandwidth schedule, albums and notifications arrive in later milestones.</p>
   </section>
 
   <!-- ============================================================ HELP -->
@@ -158,6 +290,7 @@
   <span id="f-saved" class="on">Progress saved</span>
   <span id="f-drive" class="off">Drive</span>
   <span id="f-tools" class="off">Tools</span>
+  <span id="f-net" class="off">Internet</span>
   <span id="f-conn" class="on">Connected</span>
   <span class="spacer"></span>
   <span id="f-version" class="muted"></span>

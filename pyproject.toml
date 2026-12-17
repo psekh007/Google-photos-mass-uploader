@@ -9,6 +9,10 @@ dependencies = [
     "pillow>=10.4",
     "pillow-heif>=0.18",
     "blake3>=0.4",
+    "httpx>=0.29.0",
+    "keyring>=25.7.0",
+    "google-auth-oauthlib>=1.6.0",
+    "cryptography>=46,<49",
 ]
 
 [dependency-groups]
@@ -22,7 +26,7 @@ dev = [
 # Run straight from this folder; nothing to build or install on the user's Mac.
 package = false
 # Never build anything from source on the user's Mac: wheels only.
-no-build-package = ["pillow", "pillow-heif", "blake3", "pydantic-core"]
+no-build-package = ["pillow", "pillow-heif", "blake3", "pydantic-core", "cryptography", "cffi", "charset-normalizer"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

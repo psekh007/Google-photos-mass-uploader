@@ -23,7 +23,7 @@ from . import config
 
 log = logging.getLogger("photomover.db")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # --------------------------------------------------------------------------- statuses
 
@@ -55,13 +55,18 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     SKIPPED: _PRE,
     NEEDS_FIX: _PRE | {QUEUED},
     DUPLICATE: _PRE,
-    QUEUED: frozenset({QUEUED, UPLOADING, READY, FAILED}),
+    QUEUED: frozenset({QUEUED, UPLOADING, READY, NEEDS_FIX, FAILED}),
+    # Never UPLOADING -> DONE: "done" requires Google to have confirmed creation.
     UPLOADING: frozenset({UPLOADING, UPLOADED_BYTES, QUEUED, FAILED}),
-    UPLOADED_BYTES: frozenset({UPLOADED_BYTES, DONE, QUEUED, FAILED}),
+    UPLOADED_BYTES: frozenset({UPLOADED_BYTES, UPLOADING, DONE, QUEUED, FAILED}),
     DONE: frozenset({DONE, VERIFIED, QUEUED}),  # QUEUED only via explicit "retry" after failed verify
-    FAILED: frozenset({FAILED, QUEUED, READY}),
+    FAILED: frozenset({FAILED, QUEUED, READY, NEEDS_FIX}),
     VERIFIED: frozenset({VERIFIED}),
 }
+
+# Part (split / re-encoded video piece) statuses.
+PART_PENDING = "pending"
+PART_STATUSES = ("pending", UPLOADING, UPLOADED_BYTES, DONE, FAILED, VERIFIED)
 
 
 class IllegalTransition(ValueError):
@@ -88,6 +93,12 @@ REASONS = {
     "live_photo_pair_partner": "Live Photo partner",
     "duplicate": "Exact duplicate of another file on the drive",
     "missing": "File no longer on the drive",
+    "upload_failed": "Upload failed after several tries",
+    "rejected_by_google": "Google Photos rejected the file",
+    "changed_on_drive": "File changed on the drive after the scan (rescan to pick it up)",
+    "not_found_on_verify": "Uploaded, but Google could not find it during verification",
+    "processing_failed": "Google could not process the video",
+    "fix_failed": "Could not make the fixed copy",
 }
 FLAGS = {
     "may_fail_type": "TIFF/BMP - may fail at Google",
@@ -100,6 +111,10 @@ FLAGS = {
     "large_photo": "Photo over 50 MB (slow but allowed)",
     "changed_since_upload": "File changed on drive after it was uploaded",
     "metadata_error": "Could not read metadata (dimensions/date)",
+    "date_fixed": "Uploaded as a copy with the date written in",
+    "date_fix_skipped": "Date could not be written into a copy; uploaded as is",
+    "fixed_via_derivatives": "Too big: uploaded as split/re-encoded pieces",
+    "create_unconfirmed": "Google may have created this item during a crash; re-checked",
 }
 
 # --------------------------------------------------------------------------- schema
@@ -200,6 +215,75 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+# v2 (Milestone 2+): upload state, albums, split-video parts, quota counter.
+MIGRATION_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    "files": [
+        ("album_id", "INTEGER"),
+        ("session_url", "TEXT"),          # resumable upload session (never logged)
+        ("session_at", "TEXT"),
+        ("session_size", "INTEGER"),      # size the session was opened for (copies can differ)
+        ("bytes_sent", "INTEGER NOT NULL DEFAULT 0"),
+        ("create_attempted_at", "TEXT"),  # batchCreate sent; outcome may be unknown after a crash
+        ("fix_action", "TEXT"),           # split / reencode / NULL
+        ("upload_path", "TEXT"),          # date-fixed copy in the work folder (NULL = original)
+        ("next_attempt_at", "REAL"),
+        ("run_id", "INTEGER"),
+        ("verify_note", "TEXT"),
+    ],
+    "albums": [
+        ("base_title", "TEXT"),
+        ("created_at", "TEXT"),
+        ("planned_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_error", "TEXT"),
+    ],
+    "runs": [
+        ("files_failed", "INTEGER NOT NULL DEFAULT 0"),
+        ("requests", "INTEGER NOT NULL DEFAULT 0"),
+        ("account", "TEXT"),
+        ("summary", "TEXT"),
+    ],
+}
+
+SCHEMA_V2_EXTRA = """
+CREATE UNIQUE INDEX IF NOT EXISTS ux_albums_title ON albums(title);
+CREATE INDEX IF NOT EXISTS ix_files_album ON files(album_id);
+CREATE TABLE IF NOT EXISTS parts (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    part_index INTEGER NOT NULL,
+    part_count INTEGER NOT NULL,
+    start_s REAL,
+    duration_s REAL,
+    work_path TEXT,
+    size INTEGER,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    upload_token TEXT,
+    upload_token_at TEXT,
+    session_url TEXT,
+    session_at TEXT,
+    session_size INTEGER,
+    bytes_sent INTEGER NOT NULL DEFAULT 0,
+    create_attempted_at TEXT,
+    media_item_id TEXT,
+    uploaded_at TEXT,
+    verified_at TEXT,
+    verify_note TEXT,
+    UNIQUE (file_id, kind, part_index)
+);
+CREATE TABLE IF NOT EXISTS quota (
+    day TEXT PRIMARY KEY,
+    requests INTEGER NOT NULL DEFAULT 0,
+    exhausted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+)
+"""
+
 
 def now_iso() -> str:
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -283,11 +367,37 @@ class Database:
 
     def _migrate(self, c: sqlite3.Connection, from_version: int) -> None:
         log.info("Migrating ledger schema from v%s to v%s", from_version, SCHEMA_VERSION)
-        # v1 is the initial schema; future migrations go here.
+        # Idempotent: every step checks what exists, so a half-applied migration is safe to rerun.
+        for table, cols in MIGRATION_COLUMNS.items():
+            have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+            for name, decl in cols:
+                if name not in have:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        for stmt in SCHEMA_V2_EXTRA.split(";"):
+            if stmt.strip():
+                c.execute(stmt)
 
     # -- integrity
     def quick_check(self) -> str:
         return str(self.scalar("PRAGMA quick_check"))
+
+    # -- small internal key/value store (account confirmation etc.; not user settings)
+    def get_kv(self, key: str, default: Any = None) -> Any:
+        r = self.one("SELECT value FROM kv WHERE key=?", (key,))
+        if r is None:
+            return default
+        try:
+            return json.loads(r["value"])
+        except ValueError:
+            return default
+
+    def set_kv(self, key: str, value: Any) -> None:
+        with self.write() as c:
+            if value is None:
+                c.execute("DELETE FROM kv WHERE key=?", (key,))
+            else:
+                c.execute("INSERT INTO kv(key, value) VALUES(?, ?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
 
     # -- settings
     def get_settings(self) -> dict[str, Any]:
@@ -465,11 +575,24 @@ def open_or_recover(path: Path | None = None) -> tuple[Database, str | None]:
             db = Database(p)
             msg = f"The progress ledger was damaged ({problem}). Restored from backup {b.name}."
             db.event("ledger_restored", msg, level="warning")
+            _after_restore(db)
             return db, msg
     db = Database(p)
     msg = f"The progress ledger was damaged ({problem}) and no good backup existed; started a new one."
     db.event("ledger_reset", msg, level="error")
+    _after_restore(db)
     return db, msg
+
+
+def _after_restore(db: Database) -> None:
+    """Replay the upload journal now, and again after the next scan (files may not be listed yet)."""
+    from . import journal
+
+    db.set_kv("journal_replay_pending", True)
+    try:
+        journal.replay(db)
+    except Exception:
+        log.exception("Journal replay failed")
 
 
 class BackupTimer:

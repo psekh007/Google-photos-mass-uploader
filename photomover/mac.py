@@ -365,3 +365,81 @@ def power_status() -> dict[str, Any]:
     except (OSError, subprocess.TimeoutExpired):
         pass
     return out
+
+
+def parse_wifi_signal(text: str) -> int | None:
+    """dBm of the current Wi-Fi network from `system_profiler SPAirPortDataType` output."""
+    cur = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("Current Network Information:"):
+            cur = True
+            continue
+        if cur and s.startswith("Signal / Noise:"):
+            try:
+                return int(s.split(":", 1)[1].split("dBm")[0].strip())
+            except ValueError:
+                return None
+    return None
+
+
+def wifi_status() -> dict[str, Any]:
+    """Wi-Fi signal (best effort; system_profiler is slow, so callers should cache)."""
+    out: dict[str, Any] = {"signal_dbm": None, "connected": None}
+    if not shutil.which("system_profiler"):
+        return out
+    try:
+        r = run_cmd(["system_profiler", "SPAirPortDataType"], timeout=20)
+        txt = r.stdout.decode("utf-8", "replace")
+        out["connected"] = "Current Network Information:" in txt
+        out["signal_dbm"] = parse_wifi_signal(txt)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return out
+
+
+def lid_closed() -> bool | None:
+    """True if the MacBook lid is closed (clamshell), None if unknown."""
+    if not shutil.which("ioreg"):
+        return None
+    try:
+        r = run_cmd(["ioreg", "-r", "-k", "AppleClamshellState", "-d", "1"], timeout=10)
+        txt = r.stdout.decode("utf-8", "replace")
+        if '"AppleClamshellState" = Yes' in txt:
+            return True
+        if '"AppleClamshellState" = No' in txt:
+            return False
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def pmset_value(key: str) -> str | None:
+    """Current value of a pmset setting for the active power source (e.g. disksleep)."""
+    if not shutil.which("pmset"):
+        return None
+    try:
+        r = run_cmd(["pmset", "-g"], timeout=10)
+        for line in r.stdout.decode("utf-8", "replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == key:
+                return parts[1]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def pmset_admin(key: str, value: str) -> tuple[bool, str]:
+    """Change a pmset setting with the standard macOS admin-password prompt (optional feature)."""
+    if not (key.isalnum() and value.isdigit()):
+        return False, "invalid pmset arguments"
+    if not shutil.which("osascript"):
+        return False, "not on macOS"
+    script = f'do shell script "/usr/bin/pmset -a {key} {value}" with administrator privileges'
+    try:
+        r = run_cmd(["osascript", "-e", script], timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    if r.returncode != 0:
+        return False, (r.stderr or b"").decode("utf-8", "replace").strip()[:200] or "cancelled"
+    return True, ""

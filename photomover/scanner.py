@@ -887,6 +887,12 @@ def run_pipeline(
         if roots:
             summary["hash"] = hash_pass(db, roots, cancel, progress)
             summary["finalize"] = finalize(db, list(roots), progress)
+            if db.get_kv("journal_replay_pending"):
+                from . import journal
+
+                summary["journal"] = journal.replay(db)
+                if not summary["not_connected"] and not summary["errors"]:
+                    db.set_kv("journal_replay_pending", None)  # every drive has been rescanned
     finally:
         awake.stop()
         progress.set(phase="idle", current="")
