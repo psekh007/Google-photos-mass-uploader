@@ -147,7 +147,7 @@ def test_is_tcc_denial():
 def test_choose_folders(monkeypatch):
     monkeypatch.setattr(mac.shutil, "which", lambda n: "/usr/bin/osascript")
     monkeypatch.setattr(mac, "run_cmd", lambda a, timeout=30: subprocess.CompletedProcess(
-        a, 0, "/Volumes/A/Photos/\n/Volumes/A/Video clips/\n".encode(), b""))
+        a, 0, b"/Volumes/A/Photos/\n/Volumes/A/Video clips/\n", b""))
     assert mac.choose_folders() == (["/Volumes/A/Photos/", "/Volumes/A/Video clips/"], None)
     monkeypatch.setattr(mac, "run_cmd", lambda a, timeout=30: subprocess.CompletedProcess(
         a, 1, b"", b"execution error: User canceled. (-128)"))

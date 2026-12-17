@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from photomover import config, db as dbm
+from photomover import config
+from photomover import db as dbm
 from photomover.db import Database, IllegalTransition, check_transition, open_or_recover
 
 
@@ -228,3 +229,31 @@ def test_backup_timer_runs(db):
     time.sleep(0.3)
     t.stop()
     assert dbm.list_backups()
+
+
+def test_locked_ledger_is_not_treated_as_corrupt(pm_home, monkeypatch):
+    """'database is locked' / I/O errors must never move the ledger aside."""
+    p = pm_home / "ledger.sqlite3"
+    d = Database(p)
+    _add_file(d, "keep.jpg")
+    d.close()
+
+    def locked(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(dbm.Database, "__init__", locked)
+    with pytest.raises(dbm.LedgerUnavailable):
+        open_or_recover(p)
+    monkeypatch.undo()
+    assert not list(pm_home.glob("*.corrupt-*"))
+    d2, msg = open_or_recover(p)
+    assert msg is None and d2.scalar("SELECT relpath FROM files") == "keep.jpg"
+    d2.close()
+
+
+def test_hourly_backup_skips_when_unchanged(db):
+    _add_file(db)
+    assert db.backup("first", only_if_changed=True)
+    assert db.backup("second", only_if_changed=True) is None
+    db.event("x", "change")
+    assert db.backup("third", only_if_changed=True)

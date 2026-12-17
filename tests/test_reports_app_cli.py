@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from photomover import __main__ as cli, config, doctor, fixtures, logsetup, reports, scanner
+from photomover import __main__ as cli
+from photomover import config, doctor, fixtures, logsetup, reports, scanner
 from photomover.app import AppState, create_app
 
 from .conftest import file_rows
@@ -314,3 +315,67 @@ def test_reports_survive_odd_ledger_rows(db, drive, tmp_path):
     reports.export_csv(db, tmp_path / "r.csv")
     rows, total = reports.list_files(db, "wont")
     assert any(r["status"] == "needs_fix" for r in rows)
+
+
+def test_settings_only_reclassify_when_changed(client, drive):
+    root, _ = drive
+    client.post("/api/sources/add", json={"path": str(root)})
+    client.post("/api/scan", json={})
+    _wait_job(client)
+    db = client.pm.db
+    analyzed = db.scalar("SELECT COUNT(*) FROM files WHERE analyzed_at IS NOT NULL")
+    r = client.post("/api/settings", json={"hash_all_files": True, "min_dimension": 256,
+                                           "use_mtime_fallback": False}).json()
+    assert r["changed"] == ["hash_all_files"] and r["reclassified"] == 0
+    r = client.post("/api/settings", json={"min_dimension": 0}).json()
+    assert r["changed"] == ["min_dimension"] and r["reclassified"] >= 1
+    assert db.scalar("SELECT COUNT(*) FROM files WHERE analyzed_at IS NOT NULL") == analyzed
+
+
+def test_cli_scan_refused_while_app_running(drive, capsys):
+    root, _ = drive
+    lock = cli._acquire_lock()
+    try:
+        assert cli.main(["--cli", str(root)]) == 4
+        assert "app is running" in capsys.readouterr().out
+        assert cli.main(["summary"]) == 0  # read-only commands still work
+    finally:
+        lock.close()
+
+
+def test_real_server_quits_promptly_with_open_stream(tmp_path):
+    """Regression: Quit must not hang while the browser's live-update stream is open."""
+    import os
+    import subprocess
+    import sys
+    import urllib.request
+
+    env = dict(os.environ, PHOTOMOVER_HOME=str(tmp_path / "home"))
+    proc = subprocess.Popen([sys.executable, "-m", "photomover", "--no-browser"], env=env,
+                            cwd=str(Path(__file__).resolve().parents[1]),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        url_file = tmp_path / "home" / "app.url"
+        for _ in range(200):
+            if url_file.exists():
+                break
+            time.sleep(0.05)
+        url = url_file.read_text().strip()
+        base, token = url.split("/?t=")
+        time.sleep(0.5)
+        req = urllib.request.Request(base + "/api/stream", headers={"X-PM-Token": token})
+        stream = urllib.request.urlopen(req, timeout=10)
+        assert stream.readline().startswith(b"data:")
+        q = urllib.request.Request(base + "/api/shutdown", data=b"{}", method="POST",
+                                   headers={"X-PM-Token": token, "Content-Type": "application/json"})
+        urllib.request.urlopen(q, timeout=10).read()
+        t0 = time.time()
+        proc.wait(timeout=20)
+        assert time.time() - t0 < 15
+        out = proc.stdout.read().decode()
+        assert "Photo Mover stopped" in out
+        assert not (tmp_path / "home" / "running.flag").exists()
+        assert list((tmp_path / "home" / "backups").glob("*exit*"))
+    finally:
+        if proc.poll() is None:
+            proc.kill()

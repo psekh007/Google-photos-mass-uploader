@@ -258,3 +258,32 @@ def test_no_write_flags_in_exiftool_args():
         assert not (arg.startswith("-") and "=" in arg), arg  # "-TAG=value" would be a write
         assert arg.lower() not in ("-overwrite_original", "-o", "-tagsfromfile", "-delete_original",
                                    "-overwrite_original_in_place", "-geotag")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="posix only")
+def test_exiftool_restart_does_not_mix_outputs(tmp_path):
+    """After a timeout kill, output from the dead process must never reach the new one."""
+    counter = tmp_path / "runs"
+    body = (
+        "import sys, time, pathlib\n"
+        f"c = pathlib.Path({str(counter)!r})\n"
+        "n = int(c.read_text()) if c.exists() else 0\n"
+        "c.write_text(str(n + 1))\n"
+        "if n == 0:\n"
+        "    print('[{\"SourceFile\": \"stale\"}]'); sys.stdout.flush(); time.sleep(30)\n"
+        "for line in sys.stdin:\n"
+        "    if line.startswith('-execute'):\n"
+        "        k = line.strip()[8:]\n"
+        "        print('[{\"ImageSize\": \"640 480\"}]'); print('{ready' + k + '}'); sys.stdout.flush()\n"
+    )
+    exe = _fake_exe(tmp_path, body)
+    et = ExifTool(exe, timeout=0.5)
+    with pytest.raises(ExifToolError):
+        et.read(["/x/a.jpg"])
+    recs = et.read(["/x/a.jpg"])
+    assert recs[0].get("ImageSize") == "640 480"
+    et.close()
+
+
+def test_exiftool_args_request_utc_conversion():
+    assert "QuickTimeUTC=1" in ExifTool.ARGS

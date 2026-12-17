@@ -81,3 +81,21 @@ def test_folder_no_date(folder):
 def test_folder_uses_root_name():
     assert parse_folder_date("", root_name="2005 Wedding") == ("2005-01-01T00:00:00", "year")
     assert parse_folder_date("sub", root_name="2005 Wedding") == ("2005-01-01T00:00:00", "year")
+
+
+def test_utc_dates_converted_to_local(monkeypatch):
+    import os
+    import time
+
+    monkeypatch.setenv("TZ", "America/Toronto")
+    time.tzset()
+    try:
+        assert parse_exif_datetime("2019-07-04T12:34:56.000000Z") == ("2019-07-04T08:34:56", "second")
+        assert parse_exif_datetime("2019:07:04 12:34:56+00:00") == ("2019-07-04T08:34:56", "second")
+        # explicit non-UTC offset = local time where taken: keep wall clock
+        assert parse_exif_datetime("2019:07:04 12:34:56+02:00") == ("2019-07-04T12:34:56", "second")
+        # no zone: camera wall clock
+        assert parse_exif_datetime("2019:07:04 12:34:56") == ("2019-07-04T12:34:56", "second")
+    finally:
+        os.environ.pop("TZ", None)
+        time.tzset()

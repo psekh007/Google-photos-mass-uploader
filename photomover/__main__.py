@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config, logsetup
+from .db import LedgerUnavailable
 
 log = logging.getLogger("photomover.main")
 
@@ -99,6 +100,10 @@ def cmd_cli(args: argparse.Namespace) -> int:
     from . import scanner
     from .db import open_or_recover
 
+    lock = _acquire_lock()
+    if lock is None:
+        print("The Photo Mover app is running. Use the app to scan, or quit it first, then run this again.")
+        return 4
     db, msg = open_or_recover()
     if msg:
         print("NOTE:", msg)
@@ -144,9 +149,10 @@ def cmd_cli(args: argparse.Namespace) -> int:
 
             print("CSV report: ", reports.export_csv(db))
             print("HTML report:", reports.export_html(db))
-        db.backup("cli")
+        db.backup("cli", only_if_changed=False)
     finally:
         db.close()
+        lock.close()
     return 0
 
 
@@ -280,9 +286,23 @@ def cmd_ui(args: argparse.Namespace) -> int:
         os.chmod(uf, 0o600)
 
     app = create_app(st)
-    ucfg = uvicorn.Config(app, log_config=None, access_log=False, lifespan="off", timeout_keep_alive=30)
+    ucfg = uvicorn.Config(app, log_config=None, access_log=False, lifespan="off", timeout_keep_alive=30,
+                          timeout_graceful_shutdown=3)
     server = uvicorn.Server(ucfg)
-    st.shutdown_cb = lambda: setattr(server, "should_exit", True)
+
+    def request_exit() -> None:
+        st.stopping.set()
+        server.should_exit = True
+
+    st.shutdown_cb = request_exit
+    # Ctrl+C / closing the Terminal: end the live-update streams first so shutdown is quick.
+    orig_handle_exit = server.handle_exit
+
+    def handle_exit(sig: int, frame: Any) -> None:
+        st.stopping.set()
+        orig_handle_exit(sig, frame)
+
+    server.handle_exit = handle_exit  # type: ignore[method-assign]
 
     def announce() -> None:
         for _ in range(200):
@@ -359,6 +379,10 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nStopped.")
         return 130
+    except LedgerUnavailable as e:
+        log.error("%s", e)
+        print(f"\n{e}", file=sys.stderr)
+        return 5
     except Exception as e:
         log.exception("Fatal error")
         print(f"\nPhoto Mover hit an unexpected error: {type(e).__name__}: {e}", file=sys.stderr)

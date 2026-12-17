@@ -55,6 +55,31 @@ class VolumeInfo:
     internal: bool | None = None
 
 
+def canonical_path(path: Path) -> Path:
+    """The path with the exact letter case stored on disk.
+
+    macOS volumes are usually case-insensitive, so '/Volumes/Drive/photos' opens the folder
+    'Photos' but realpath() keeps the typed case. F_GETPATH asks the kernel for the real name.
+    """
+    import fcntl
+
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if getpath is None:
+        return path
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return path
+    try:
+        raw = fcntl.fcntl(fd, getpath, bytes(1024))
+        real = os.fsdecode(raw.split(b"\0", 1)[0])
+        return Path(real) if real else path
+    except OSError:
+        return path
+    finally:
+        os.close(fd)
+
+
 def find_mount_point(path: Path) -> Path:
     """Walk up from `path` to the mount point containing it."""
     p = Path(os.path.abspath(path))

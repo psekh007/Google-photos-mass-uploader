@@ -75,9 +75,10 @@ function show(name) {
 }
 
 // ------------------------------------------------------------------ live state
+let ES = null;
 function connect() {
   let es;
-  try { es = new EventSource("/api/stream"); } catch (e) { poll(); return; }
+  try { es = new EventSource("/api/stream"); ES = es; } catch (e) { poll(); return; }
   es.onmessage = (ev) => {
     let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
     if (d.stream_error) { console.warn(d.stream_error); return; }
@@ -225,6 +226,7 @@ $("btn-export").onclick = (e) => guarded(e.target, exportReport);
 $("btn-export2").onclick = (e) => guarded(e.target, exportReport);
 $("quit").onclick = (e) => guarded(e.target, async () => {
   if (!confirm("Quit Photo Mover? Progress is saved and nothing is lost.")) return;
+  if (ES) ES.close();
   await api("/api/shutdown", { body: {} });
   document.body.innerHTML = "<main><h2>Photo Mover has stopped.</h2><p>Your progress is saved. You can close this tab.</p></main>";
 });
@@ -403,7 +405,8 @@ $("btn-save-settings").onclick = (e) => guarded(e.target, async () => {
   const d = await api("/api/settings", { body: { hash_all_files: $("set-hash-all").checked,
     use_mtime_fallback: $("set-mtime").checked, min_dimension: Number($("set-mindim").value) } });
   const errs = Object.entries(d.errors || {});
-  $("settings-note").textContent = errs.length ? errs.map(([k, v]) => k + ": " + v).join("; ") : "Saved. Run Scan drive again to apply.";
+  $("settings-note").textContent = errs.length ? errs.map(([k, v]) => k + ": " + v).join("; ")
+    : (d.changed.length ? "Saved." + (d.reclassified ? ` ${hn(d.reclassified)} file decision(s) updated.` : "") : "No changes.");
 });
 
 // ------------------------------------------------------------------ help & diagnostics

@@ -48,6 +48,8 @@ class AppState:
     _sources_cache: tuple[float, list[dict[str, Any]]] | None = None
     _tools_cache: dict[str, Any] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    _sources_refresh: threading.Lock = field(default_factory=threading.Lock)
+    stopping: threading.Event = field(default_factory=threading.Event)
 
     def invalidate(self) -> None:
         with self._lock:
@@ -70,10 +72,20 @@ class AppState:
             c = self._sources_cache
             if c and time.time() - c[0] < 5.0:
                 return c[1]
-        s = scanner.source_status(self.db)
-        with self._lock:
-            self._sources_cache = (time.time(), s)
-        return s
+        # Single flight: one diskutil/drive probe at a time; others reuse the last answer.
+        if not self._sources_refresh.acquire(blocking=c is None, timeout=60 if c is None else -1):
+            return c[1] if c else []
+        try:
+            with self._lock:
+                c2 = self._sources_cache
+                if c2 and time.time() - c2[0] < 5.0:
+                    return c2[1]
+            s = scanner.source_status(self.db)
+            with self._lock:
+                self._sources_cache = (time.time(), s)
+            return s
+        finally:
+            self._sources_refresh.release()
 
     def tools(self) -> dict[str, Any]:
         if self._tools_cache is None:
@@ -169,7 +181,7 @@ def create_app(st: AppState) -> FastAPI:
     @app.get("/api/stream")
     async def api_stream(request: Request) -> StreamingResponse:
         async def gen():  # type: ignore[no-untyped-def]
-            while True:
+            while not st.stopping.is_set():
                 if await request.is_disconnected():
                     break
                 try:
@@ -214,7 +226,9 @@ def create_app(st: AppState) -> FastAPI:
     @app.get("/api/sources/{sid}/tree")
     async def api_tree(sid: int) -> dict[str, Any]:
         rows = await run_in_threadpool(reports.folder_tree, st.db, sid)
-        excl = [r["relpath"] for r in st.db.query("SELECT relpath FROM exclusions WHERE source_id=?", (sid,))]
+        excl_rows = await run_in_threadpool(
+            st.db.query, "SELECT relpath FROM exclusions WHERE source_id=?", (sid,))
+        excl = [r["relpath"] for r in excl_rows]
         return {"folders": rows, "exclusions": excl}
 
     @app.post("/api/sources/{sid}/exclusions")
@@ -332,15 +346,21 @@ def create_app(st: AppState) -> FastAPI:
 
     @app.get("/api/timeline")
     async def api_timeline(limit: int = 200) -> dict[str, Any]:
-        return {"events": st.db.recent_events(max(1, min(limit, 1000)))}
+        return {"events": await run_in_threadpool(st.db.recent_events, max(1, min(limit, 1000)))}
 
     @app.get("/api/settings")
     async def api_settings_get() -> dict[str, Any]:
-        return {"settings": st.db.get_settings(), "defaults": config.DEFAULT_SETTINGS}
+        return {"settings": await run_in_threadpool(st.db.get_settings), "defaults": config.DEFAULT_SETTINGS}
 
     @app.post("/api/settings")
     async def api_settings_set(body: dict[str, Any]) -> dict[str, Any]:
-        errors = {}
+        if st.jobs.running:
+            raise HTTPException(409, "Stop the current scan before changing settings.")
+        return await run_in_threadpool(_apply_settings, body)
+
+    def _apply_settings(body: dict[str, Any]) -> dict[str, Any]:
+        errors: dict[str, str] = {}
+        before = st.db.get_settings()
         for k, v in body.items():
             if k not in config.DEFAULT_SETTINGS:
                 errors[k] = "unknown setting"
@@ -359,17 +379,20 @@ def create_app(st: AppState) -> FastAPI:
                     errors[k] = "out of range"
                     continue
             st.db.set_setting(k, v)
-        if any(k in body for k in ("min_dimension", "use_mtime_fallback")) and not errors:
-            # Re-decide affected files on the next scan.
-            with st.db.write() as c:
-                c.execute("UPDATE files SET analyzed_at=NULL WHERE media_kind<>'other' AND status IN "
-                          "('discovered','ready','skipped','duplicate','needs_fix') AND reason IS NOT 'unreadable'")
-            st.db.event("settings_changed", "Settings changed; run Scan again to apply them")
+        after = st.db.get_settings()
+        changed = sorted(k for k in after if after[k] != before.get(k))
+        result: dict[str, Any] = {"settings": after, "errors": errors, "changed": changed, "reclassified": 0}
+        if changed:
+            st.db.event("settings_changed", "Changed: " + ", ".join(f"{k}={after[k]}" for k in changed))
+        if {"min_dimension", "use_mtime_fallback"} & set(changed):
+            # Re-decide from what's already in the ledger: no need to re-read the drive.
+            result["reclassified"] = scanner.reclassify(st.db)["changed"]
         st.invalidate()
-        return {"settings": st.db.get_settings(), "errors": errors}
+        return result
 
     @app.post("/api/shutdown")
     async def api_shutdown() -> dict[str, Any]:
+        st.stopping.set()  # ends live-update streams so the server can close promptly
         if st.shutdown_cb:
             threading.Timer(0.3, st.shutdown_cb).start()
         return {"ok": True}

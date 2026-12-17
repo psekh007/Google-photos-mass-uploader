@@ -64,6 +64,13 @@ def parse_exif_datetime(value: object) -> Parsed | None:
         return None
     if (y, mo, d) in ((1904, 1, 1), (1970, 1, 1)) and h == mi == 0:
         return None
+    rest = s[m.end():]
+    if m.group(4) and re.match(r"^(\.\d+)?\s*(Z|UTC|\+00:?00)\s*$", rest, re.I):
+        # Explicit UTC (ffprobe creation_time, some video tags): convert to this Mac's local time,
+        # matching what cameras store. Other offsets already are the local time where taken.
+        local = when.replace(tzinfo=dt.UTC).astimezone().replace(tzinfo=None)
+        if MIN_YEAR <= local.year <= _max_year():
+            when = local
     return _iso(when), "second" if m.group(4) else "day"
 
 

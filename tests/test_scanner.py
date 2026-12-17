@@ -162,19 +162,144 @@ def test_hash_read_error_marks_unreadable(db, drive, monkeypatch):
     assert file_rows(db, sid)["SameSize/a.jpg"]["reason"] == "unreadable"
 
 
-def test_drive_health_warning(db, tmp_path, monkeypatch):
+def test_drive_health_warning_for_scattered_errors(db, tmp_path, monkeypatch):
     root = tmp_path / "bad"
     root.mkdir()
-    for i in range(config.UNREADABLE_WARNING_THRESHOLD + 2):
-        (root / f"p{i}.jpg").write_bytes(fixtures.make_jpeg(300, 300, (i, i, i)))
+    n = config.UNREADABLE_WARNING_THRESHOLD + 2
+    for i in range(2 * n):
+        (root / f"p{i:03d}.jpg").write_bytes(fixtures.make_jpeg(300, 300, (i % 255, 1, 1)))
+    real = media.probe_read
+
+    def every_other(path, nbytes=65536):
+        if int(Path(path).stem[1:]) % 2:
+            raise OSError(errno.EIO, "Input/output error")
+        return real(path, nbytes)
+
+    monkeypatch.setattr(media, "probe_read", every_other)
+    sid, summary = _scan(db, root)
+    assert db.scalar("SELECT COUNT(*) FROM files WHERE reason='unreadable'") == n
+    assert summary["finalize"].get("health_warnings") == [sid]
+    assert any(e["kind"] == "drive_health" for e in db.recent_events())
+
+
+def test_error_streak_stops_scan_without_damage(db, tmp_path, monkeypatch):
+    """A drive that drops off the bus (but /Volumes/X still exists) must not get every file
+    marked unreadable: the scan stops and a rescan later continues normally."""
+    root = tmp_path / "flaky"
+    root.mkdir()
+    for i in range(40):
+        (root / f"p{i:03d}.jpg").write_bytes(fixtures.make_jpeg(300, 300, (i, 2, 2)))
 
     def eio(path, nbytes=65536):
         raise OSError(errno.EIO, "Input/output error")
 
+    r = add_source(db, str(root))
+    real = media.probe_read
     monkeypatch.setattr(media, "probe_read", eio)
-    sid, summary = _scan(db, root)
-    assert summary["finalize"].get("health_warnings") == [sid]
-    assert any(e["kind"] == "drive_health" for e in db.recent_events())
+    with pytest.raises(scanner.DriveDisconnected, match="in a row"):
+        run_pipeline(db, [r.source_id], keep_awake=False)
+    assert db.scalar("SELECT COUNT(*) FROM files WHERE reason='unreadable'") == 0
+    monkeypatch.setattr(media, "probe_read", real)
+    run_pipeline(db, [r.source_id], keep_awake=False)
+    assert db.scalar("SELECT COUNT(*) FROM files WHERE status IN ('ready','duplicate')") == 40
+    assert db.scalar("SELECT COUNT(*) FROM files WHERE reason='unreadable'") == 0
+
+
+def test_failed_folder_listing_does_not_mark_missing(db, drive, monkeypatch):
+    root, _ = drive
+    sid, _ = _scan(db, root)
+    real = os.scandir
+
+    def scandir(path):
+        if str(path).endswith("Family"):
+            raise OSError(errno.EIO, "Input/output error")
+        return real(path)
+
+    monkeypatch.setattr(scanner.os, "scandir", scandir)
+    s = run_pipeline(db, [sid], keep_awake=False)
+    assert s["sources"][sid]["scan"]["missing"] == 0
+    assert db.scalar("SELECT COUNT(*) FROM files WHERE missing=1") == 0
+
+
+def test_fat_dst_shift_is_not_a_change(db, tmp_path):
+    root = tmp_path / "fat"
+    root.mkdir()
+    p = root / "a.jpg"
+    p.write_bytes(fixtures.make_jpeg(300, 300, exif_date="2019:01:01 00:00:00"))
+    r = add_source(db, str(root))
+    with db.write() as c:
+        c.execute("UPDATE sources SET fs_type='msdos'")
+    run_pipeline(db, [r.source_id], keep_awake=False)
+    st = p.stat()
+    os.utime(p, (st.st_atime, st.st_mtime + 3600))
+    s = run_pipeline(db, [r.source_id], keep_awake=False)["sources"][r.source_id]["scan"]
+    assert s["changed"] == 0 and s["unchanged"] == 1
+    with db.write() as c:
+        c.execute("UPDATE sources SET fs_type='apfs'")
+    os.utime(p, (st.st_atime, st.st_mtime + 7200))
+    s = run_pipeline(db, [r.source_id], keep_awake=False)["sources"][r.source_id]["scan"]
+    assert s["changed"] == 1
+
+
+def test_cross_drive_duplicate_with_other_drive_unplugged(db, tmp_path):
+    """Drive A scanned, then unplugged; drive B has a copy of one of A's files."""
+    img = fixtures.make_jpeg(300, 300, exif_date="2019:01:01 00:00:00")
+    other = fixtures.make_jpeg(320, 320, exif_date="2019:01:02 00:00:00")
+    a, b = tmp_path / "A", tmp_path / "B"
+    a.mkdir()
+    b.mkdir()
+    (a / "x.jpg").write_bytes(img)
+    (a / "y.jpg").write_bytes(other)  # makes a's sizes non-unique? no: different size
+    (b / "copy.jpg").write_bytes(img)
+    ra = add_source(db, str(a))
+    run_pipeline(db, [ra.source_id], keep_awake=False)
+    a.rename(tmp_path / "A-unplugged")
+    rb = add_source(db, str(b))
+    run_pipeline(db, [rb.source_id], keep_awake=False)
+    # B's file now has a partial hash; when A returns, A's file is fingerprinted too.
+    (tmp_path / "A-unplugged").rename(a)
+    run_pipeline(db, None, keep_awake=False)
+    rows = {r["relpath"]: r["status"] for r in db.query("SELECT relpath, status FROM files")}
+    assert sorted([rows["x.jpg"], rows["copy.jpg"]]) == ["duplicate", "ready"]
+
+
+def test_folder_date_ignores_whole_drive_name(db, tmp_path, monkeypatch):
+    """A drive named 'Backup 2019' must not date every undated file 2019."""
+    from photomover import scanner as sc
+
+    root = tmp_path / "Backup 2019"
+    (root / "misc").mkdir(parents=True)
+    (root / "misc/a.png").write_bytes(fixtures.make_png(300, 300))
+    r = add_source(db, str(root))
+    with db.write() as c:  # simulate: the source is the whole volume
+        c.execute("UPDATE sources SET root_relpath='' WHERE id=?", (r.source_id,))
+    assert sc._root_name(db, r.source_id) == ""
+    with db.write() as c:
+        c.execute("UPDATE sources SET root_relpath='Photos/2012 Trip' WHERE id=?", (r.source_id,))
+    assert sc._root_name(db, r.source_id) == "2012 Trip"
+
+
+def test_reclassify_after_settings_change(db, drive):
+    root, _ = drive
+    sid, _ = _scan(db, root)
+    analyzed_before = db.scalar("SELECT COUNT(*) FROM files WHERE analyzed_at IS NOT NULL")
+    db.set_setting("min_dimension", 0)
+    db.set_setting("use_mtime_fallback", True)
+    res = scanner.reclassify(db)
+    rows = file_rows(db, sid)
+    assert rows["Misc/tiny.png"]["status"] == "ready"
+    assert rows["Undated/random.png"]["date_source"] == "mtime"
+    assert rows["2019 Iceland/IMG_0001 copy.JPG"]["status"] == "duplicate"
+    assert "has_sidecar" in flags_of(rows["2019 Iceland/IMG_0002.JPG"])
+    assert res["changed"] >= 2
+    # nothing was queued for re-reading from the drive
+    assert db.scalar("SELECT COUNT(*) FROM files WHERE analyzed_at IS NOT NULL") == analyzed_before
+    db.set_setting("min_dimension", 256)
+    db.set_setting("use_mtime_fallback", False)
+    scanner.reclassify(db)
+    rows = file_rows(db, sid)
+    assert rows["Misc/tiny.png"]["reason"] == "too_small"
+    assert "no_date" in flags_of(rows["Undated/random.png"])
 
 
 def test_tcc_denial_reported(db, drive, monkeypatch):

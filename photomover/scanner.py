@@ -9,7 +9,6 @@ Phases, each resumable from the ledger:
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import logging
 import os
@@ -120,6 +119,8 @@ def add_source(db: Database, folder: str, allow_inside_home: bool = False) -> Ad
         p = Path(os.path.realpath(p))
     except OSError as e:
         return AddResult(False, f"Could not resolve {folder}: {e}")
+    if p.is_dir():
+        p = mac.canonical_path(p)
     if not p.exists():
         return AddResult(False, f"Folder not found: {p}. Is the drive connected?")
     if not p.is_dir():
@@ -149,7 +150,8 @@ def add_source(db: Database, folder: str, allow_inside_home: bool = False) -> Ad
     # Overlap check: nested sources would double count files.
     for s in db.query("SELECT * FROM sources WHERE volume_uuid=? AND enabled=1", (vol.uuid,)):
         other = s["root_relpath"]
-        if _is_under(rel, other) or _is_under(other, rel):
+        if (_is_under(rel, other) or _is_under(other, rel)
+                or _is_under(rel.casefold(), other.casefold()) or _is_under(other.casefold(), rel.casefold())):
             return AddResult(
                 False,
                 f"This overlaps a folder already added ({s['volume_name_at_add']}/{other or ''}). "
@@ -270,6 +272,10 @@ def fast_scan(
     progress = progress or Progress()
     scan_id = int(time.time() * 1000)
     excl = _load_exclusions(db, source_id)
+    src = db.one("SELECT fs_type FROM sources WHERE id=?", (source_id,))
+    # FAT32 stores local time: after a daylight-saving change every mtime shifts by exactly 1 h.
+    fat = bool(src and (src["fs_type"] or "").lower() in ("msdos", "fat32", "fat16", "vfat"))
+    failed_dirs: list[str] = []
     stats = {"files": 0, "new": 0, "changed": 0, "unchanged": 0, "dir_errors": 0, "missing": 0,
              "bytes": 0, "bad_names": 0, "changed_after_upload": 0}
     with db.write() as c:
@@ -339,6 +345,7 @@ def fast_scan(
                     mac.PERMISSION_HELP if mac.is_tcc_denial(e) else f"Cannot list {abs_dir}: {e}"
                 ) from e
             stats["dir_errors"] += 1
+            failed_dirs.append(rel_dir)
             msg = f"Could not open folder {rel_dir}: {e.strerror or e}"
             progress.error(msg)
             db.event("scan_dir_error", msg, level="warning", source_id=source_id)
@@ -403,7 +410,7 @@ def fast_scan(
                 stats["new"] += 1
                 pending_ins.append((source_id, rel, rel_dir, size, mtime, kind, ext, status, reason,
                                     is_ex, scan_id, analyzed, ts, unreadable_err))
-            elif (row["size"] == size and abs(float(row["mtime"]) - mtime) < 0.002 and not unreadable_err
+            elif (row["size"] == size and _same_mtime(float(row["mtime"]), mtime, fat) and not unreadable_err
                   and not (row["status"] == "skipped" and row["reason"] == "unreadable")):
                 stats["unchanged"] += 1
                 pending_upd.append((scan_id, is_ex, row["id"]))
@@ -424,10 +431,15 @@ def fast_scan(
     flush()
 
     # Completed walk: anything not seen is missing (local mark only, never deletes remotely).
+    # Files inside folders that could not be listed this time are NOT marked missing.
+    keep_sql, keep_params = "", []
+    for d in failed_dirs:
+        keep_sql += " AND NOT (dir_relpath=? OR substr(dir_relpath, 1, ?)=?)"
+        keep_params += [d, len(d) + 1, d + "/"]
     with db.write() as c:
         cur = c.execute(
-            "UPDATE files SET missing=1 WHERE source_id=? AND seen_scan<>? AND missing=0",
-            (source_id, scan_id),
+            "UPDATE files SET missing=1 WHERE source_id=? AND seen_scan<>? AND missing=0" + keep_sql,
+            (source_id, scan_id, *keep_params),
         )
         stats["missing"] = cur.rowcount
         c.execute("UPDATE sources SET last_scan_completed_at=? WHERE id=?", (now_iso(), source_id))
@@ -444,8 +456,41 @@ def fast_scan(
 # --------------------------------------------------------------------------- phase 2: analyze
 
 
-def _err_is_disconnect(e: OSError) -> bool:
-    return e.errno in (errno.ENOENT, errno.ENXIO, errno.ENODEV, errno.EIO, errno.ENOTDIR)
+def _same_mtime(old: float, new: float, fat: bool) -> bool:
+    d = abs(old - new)
+    return d < 0.002 or (fat and abs(d - 3600) < 2.5)
+
+
+MAX_CONSECUTIVE_READ_ERRORS = 10
+
+
+class ReadErrorGuard:
+    """Many read errors in a row usually mean the drive dropped off the bus (often before
+    /Volumes/X disappears). Stop instead of marking hundreds of good files unreadable."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.streak = 0
+
+    def ok(self) -> None:
+        self.streak = 0
+
+    def failed(self, relpath: str, e: OSError) -> None:
+        if not self.root.exists():
+            raise DriveDisconnected(f"Drive disappeared while reading {relpath}") from e
+        self.streak += 1
+        if self.streak >= MAX_CONSECUTIVE_READ_ERRORS:
+            raise DriveDisconnected(
+                f"{self.streak} read errors in a row (last: {relpath}: {e.strerror or e}). The drive may "
+                "have disconnected or be failing. Check the cable, reconnect it and scan again."
+            ) from e
+
+
+def _root_name(db: Database, source_id: int) -> str:
+    """Folder-name dates may use the selected folder's own name, but never a whole drive's name."""
+    s = db.one("SELECT root_relpath FROM sources WHERE id=?", (source_id,))
+    rel = (s["root_relpath"] if s else "") or ""
+    return rel.rsplit("/", 1)[-1] if rel else ""
 
 
 def analyze(
@@ -459,7 +504,8 @@ def analyze(
     progress = progress or Progress()
     settings = db.get_settings()
     use_mtime = bool(settings.get("use_mtime_fallback"))
-    root_name = root.name
+    root_name = _root_name(db, source_id)
+    guard = ReadErrorGuard(root)
     where = ("source_id=? AND analyzed_at IS NULL AND missing=0 AND is_excluded=0 AND "
              "media_kind<>'other' AND status IN ('discovered','ready','skipped','needs_fix','duplicate')")
     total = int(db.scalar(f"SELECT COUNT(*) FROM files WHERE {where}", (source_id,)) or 0)
@@ -488,13 +534,13 @@ def analyze(
                 try:
                     media.probe_read(path)
                     readable.append(r)
+                    guard.ok()
                 except OSError as e:
-                    if not root.exists():
-                        raise DriveDisconnected(f"Drive disappeared while reading {r['relpath']}") from e
                     if mac.is_tcc_denial(e):
                         tcc_denials += 1
                         if tcc_denials >= 5 and stats["analyzed"] == 0:
                             raise SourceUnavailable(mac.PERMISSION_HELP) from e
+                    guard.failed(r["relpath"], e)
                     unreadable[r["id"]] = f"{type(e).__name__}: {e.strerror or e}"
             metas = reader.read_many(
                 [(str(root / r["relpath"]), r["ext"], r["media_kind"]) for r in readable]
@@ -587,10 +633,13 @@ def hash_pass(
     src_list = ",".join(str(int(s)) for s in roots)
     states = ",".join(f"'{s}'" for s in _HASH_CANDIDATE_STATES)
     base = f"missing=0 AND is_excluded=0 AND status IN ({states}) AND source_id IN ({src_list})"
+    # Grouping looks at the WHOLE ledger (incl. drives not plugged in right now), so a file on
+    # this drive is fingerprinted when it might duplicate one already recorded from another drive.
+    base_all = f"missing=0 AND is_excluded=0 AND status IN ({states})"
+    guards = {sid: ReadErrorGuard(r) for sid, r in roots.items()}
 
-    def read_error(fid: int, relpath: str, e: OSError, root: Path) -> None:
-        if not root.exists():
-            raise DriveDisconnected(f"Drive disappeared while reading {relpath}") from e
+    def read_error(fid: int, relpath: str, e: OSError, root: Path, sid: int) -> None:
+        guards[sid].failed(relpath, e)
         stats["errors"] += 1
         msg = f"{type(e).__name__}: {e.strerror or e}"
         progress.error(f"Unreadable while hashing: {relpath} ({msg})")
@@ -606,7 +655,7 @@ def hash_pass(
         # Step A: partial hashes for every file whose size is shared with another file.
         todo = db.query(
             f"SELECT id, source_id, relpath, size FROM files WHERE {base} AND hash IS NULL AND "
-            f"partial_hash IS NULL AND size IN (SELECT size FROM files WHERE {base} GROUP BY size "
+            f"partial_hash IS NULL AND size IN (SELECT size FROM files WHERE {base_all} GROUP BY size "
             "HAVING COUNT(*)>1) ORDER BY source_id, relpath"
         )
         progress.set(phase="hash", message="Checking possible duplicates (quick pass)", done=0,
@@ -619,8 +668,13 @@ def hash_pass(
                 ph = partial_hash(str(root / r["relpath"]), r["size"])
                 batch.append((ph, r["id"]))
                 stats["partial"] += 1
+                guards[r["source_id"]].ok()
             except OSError as e:
-                read_error(r["id"], r["relpath"], e, root)
+                if batch:  # keep finished work even if we have to stop
+                    with db.write() as c:
+                        c.executemany("UPDATE files SET partial_hash=? WHERE id=?", batch)
+                    batch.clear()
+                read_error(r["id"], r["relpath"], e, root, r["source_id"])
             progress.add(done=1)
             progress.set(current=r["relpath"])
             if len(batch) >= 500:
@@ -633,7 +687,7 @@ def hash_pass(
         # Step B: full hash where size+partial still collide.
         todo = db.query(
             f"SELECT id, source_id, relpath, size FROM files WHERE {base} AND hash IS NULL AND "
-            f"partial_hash IN (SELECT partial_hash FROM files WHERE {base} AND partial_hash IS NOT NULL "
+            f"partial_hash IN (SELECT partial_hash FROM files WHERE {base_all} AND partial_hash IS NOT NULL "
             "GROUP BY partial_hash HAVING COUNT(*)>1) ORDER BY source_id, relpath"
         )
         full_ids = [(r["id"], r["source_id"], r["relpath"], r["size"]) for r in todo]
@@ -650,8 +704,9 @@ def hash_pass(
             with db.write() as c:
                 c.execute("UPDATE files SET hash=?, hash_algo=? WHERE id=?", (hx, HASH_ALGO, fid))
             stats["full"] += 1
+            guards[sid].ok()
         except OSError as e:
-            read_error(fid, relpath, e, root)
+            read_error(fid, relpath, e, root, sid)
         progress.add(done=1)
     return stats
 
@@ -724,6 +779,69 @@ def finalize(db: Database, source_ids: Iterable[int], progress: Progress | None 
             )
             result.setdefault("health_warnings", []).append(sid)
     return result
+
+
+def reclassify(db: Database) -> dict[str, int]:
+    """Re-apply the pre-flight rules from data already in the ledger (no drive access).
+
+    Used after a settings change (minimum size, date-modified fallback) so nothing has to be
+    re-read from the drive. Embedded (EXIF/QuickTime) dates are kept; inferred dates are
+    re-derived from names/mtime.
+    """
+    settings = db.get_settings()
+    use_mtime = bool(settings.get("use_mtime_fallback"))
+    keep_flags = {"live_photo", "has_sidecar", "changed_since_upload"}
+    changed = 0
+    root_names: dict[int, str] = {}
+    last_id = 0
+    while True:
+        rows = db.query(
+            "SELECT id, source_id, relpath, dir_relpath, ext, size, mtime, media_kind, width, height, "
+            "capture_date, date_source, date_precision, status, reason, flags, last_error FROM files "
+            "WHERE id>? AND analyzed_at IS NOT NULL AND media_kind<>'other' "
+            "AND status IN ('ready','skipped','needs_fix','duplicate') "
+            "AND COALESCE(reason,'')<>'unreadable' ORDER BY id LIMIT 5000",
+            (last_id,),
+        )
+        if not rows:
+            break
+        last_id = rows[-1]["id"]
+        updates = []
+        for r in rows:
+            sid = r["source_id"]
+            if sid not in root_names:
+                root_names[sid] = _root_name(db, sid)
+            if r["date_source"] == "exif":
+                cdate, dsrc, dprec = r["capture_date"], "exif", r["date_precision"]
+            else:
+                cdate, dsrc, dprec = preflight.resolve_date(
+                    None, r["relpath"].rsplit("/", 1)[-1], r["dir_relpath"], root_names[sid],
+                    r["mtime"], use_mtime)
+            dec = preflight.classify_full({
+                "ext": r["ext"], "size": r["size"], "media_kind": r["media_kind"],
+                "width": r["width"], "height": r["height"], "date_source": dsrc,
+                "metadata_error": (r["last_error"] or "").startswith("metadata"),
+            }, settings)
+            old_flags = {f for f in (r["flags"] or "").split(",") if f}
+            flags = ",".join(sorted(dec.flags | (old_flags & keep_flags)))
+            status, reason = dec.status, dec.reason
+            if r["status"] == "duplicate" and status == "ready":
+                status, reason = "duplicate", "duplicate"  # finalize() re-decides duplicates
+            if (status, reason, flags, cdate, dsrc) != (r["status"], r["reason"], r["flags"] or "",
+                                                        r["capture_date"], r["date_source"]):
+                updates.append((status, reason, flags, cdate, dsrc, dprec, r["id"]))
+        if updates:
+            changed += len(updates)
+            with db.write() as c:
+                c.executemany(
+                    "UPDATE files SET status=?, reason=?, flags=?, capture_date=?, date_source=?, "
+                    "date_precision=? WHERE id=? AND status IN ('ready','skipped','needs_fix','duplicate')",
+                    updates,
+                )
+    ids = [r["id"] for r in db.query("SELECT id FROM sources WHERE enabled=1")]
+    finalize(db, ids)
+    db.event("reclassified", f"Settings applied: {changed:,} file decision(s) changed")
+    return {"changed": changed}
 
 
 # --------------------------------------------------------------------------- orchestration

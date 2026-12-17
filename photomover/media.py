@@ -148,6 +148,7 @@ class ExifTool:
         "-json", "-n", "-fast", "-q", "-q", "-m",
         "-charset", "filename=utf8",
         "-api", "largefilesupport=1",
+        "-api", "QuickTimeUTC=1",  # QuickTime dates are UTC by spec: show them in Mac local time
         "-ImageSize", "-ImageWidth", "-ImageHeight", "-ExifImageWidth", "-ExifImageHeight",
         "-Duration", *[f"-{t}" for t in _EXIF_DATE_TAGS],
     ]
@@ -165,14 +166,15 @@ class ExifTool:
             [self.exe, "-stay_open", "True", "-@", "-"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        self._lines = queue.Queue()
+        q: queue.Queue[bytes | None] = queue.Queue()
+        self._lines = q  # each process gets its own queue: a dead process can't leak into a new one
         proc = self._proc
 
         def pump_out() -> None:
             assert proc.stdout
             for line in iter(proc.stdout.readline, b""):
-                self._lines.put(line)
-            self._lines.put(None)
+                q.put(line)
+            q.put(None)
 
         def pump_err() -> None:
             assert proc.stderr

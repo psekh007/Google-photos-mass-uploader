@@ -10,6 +10,7 @@ import contextlib
 import datetime as dt
 import json
 import logging
+import os
 import shutil
 import sqlite3
 import threading
@@ -355,8 +356,22 @@ class Database:
             c.execute(f"UPDATE files SET {', '.join(cols)} WHERE id=?", vals)
 
     # -- backups
-    def backup(self, label: str = "auto") -> Path | None:
+    def _fingerprint(self) -> tuple[Any, ...]:
+        out: list[Any] = []
+        for suf in ("", "-wal"):
+            try:
+                st = os.stat(str(self.path) + suf)
+                out += [st.st_size, st.st_mtime_ns]
+            except OSError:
+                out += [None, None]
+        return tuple(out)
+
+    def backup(self, label: str = "auto", only_if_changed: bool = False) -> Path | None:
         """Consistent online snapshot using SQLite's backup API; keep the last N."""
+        fp = self._fingerprint()
+        if only_if_changed and fp == getattr(self, "_last_backup_fp", None):
+            log.debug("Ledger unchanged since last backup; skipping")
+            return None
         dest_dir = config.backups_dir()
         dest_dir.mkdir(parents=True, exist_ok=True)
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -373,6 +388,7 @@ class Database:
             finally:
                 src.close()
             tmp.replace(dest)
+            self._last_backup_fp = fp
         except (sqlite3.Error, OSError):
             log.exception("Ledger backup failed")
             with contextlib.suppress(OSError):
@@ -397,6 +413,18 @@ def prune_backups(dest_dir: Path, keep: int) -> None:
             p.unlink()
 
 
+_CORRUPTION_MARKERS = ("file is not a database", "malformed", "corrupt", "file is encrypted")
+
+
+class LedgerUnavailable(RuntimeError):
+    """The ledger exists but can't be opened right now (locked, I/O error, permissions)."""
+
+
+def _is_corruption(e: BaseException) -> bool:
+    msg = str(e).lower()
+    return isinstance(e, sqlite3.DatabaseError) and any(m in msg for m in _CORRUPTION_MARKERS)
+
+
 def open_or_recover(path: Path | None = None) -> tuple[Database, str | None]:
     """Open the ledger; if it is corrupt, set it aside and restore the newest good backup.
 
@@ -411,6 +439,13 @@ def open_or_recover(path: Path | None = None) -> tuple[Database, str | None]:
         db.close()
         problem = f"integrity check said: {res[:200]}"
     except sqlite3.DatabaseError as e:
+        if not _is_corruption(e):
+            # "database is locked", "disk I/O error", "unable to open": NOT corruption.
+            # Never move the ledger aside for these; tell the user instead.
+            raise LedgerUnavailable(
+                f"The progress ledger ({p}) can't be opened right now: {e}. If Photo Mover is open in "
+                "another window, use that one; otherwise check the Mac's disk and try again."
+            ) from e
         problem = f"could not open: {e}"
     log.error("Ledger %s is damaged (%s); attempting restore from backup", p, problem)
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -454,4 +489,4 @@ class BackupTimer:
 
     def _run(self) -> None:
         while not self._stop.wait(self.interval):
-            self.db.backup("hourly")
+            self.db.backup("hourly", only_if_changed=True)
