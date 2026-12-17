@@ -32,7 +32,12 @@ from .quota import QuotaCounter, QuotaExhausted
 
 log = logging.getLogger("photomover.uploader")
 
-MAX_CREATE_TRIES = 3
+MAX_CREATE_TRIES = 5
+# Items waiting to be added to an album are held back until their album has a full batch of 50,
+# the upload has moved past that album, or they have waited this long (tokens last 24 h).
+CREATE_MAX_WAIT_S = 4 * 3600
+CREATE_QUEUE_CAP = 3000  # stop starting uploads if this many items are waiting (Google not taking them)
+CREATE_FAIL_BLOCK = 6  # consecutive failed album-adds before pausing with "needs attention"
 
 
 # ---------------------------------------------------------------------------- units
@@ -118,6 +123,7 @@ class Uploader:
         self._create_thread: threading.Thread | None = None
         self._not_before: dict[tuple[str, int], float] = {}
         self._skip: set[tuple[str, int]] = set()
+        self._create_fail_streak = 0
         self._queue: deque[Unit] = deque()
         self._roots: dict[int, tuple[float, Any]] = {}
         self.phase = "idle"
@@ -175,9 +181,12 @@ class Uploader:
         self._stop.set()
         self._abort.set()
         self._chunk_pause.set()
-        # Abandon requests that are waiting on Google: the ledger already has everything needed
-        # to resume (resumable sessions keep their confirmed offset).
-        self.client.reset_connections()
+        # Abandon uploads that are waiting on Google: the ledger already has everything needed
+        # to resume (resumable sessions keep their confirmed offset). But never cut an album-add
+        # (batchCreate) or album creation mid-way: a lost reply there costs re-uploads or makes a
+        # duplicate empty album. The create thread finishes its current call, then stops.
+        if not self._create_running():
+            self.client.reset_connections()
         if wait:
             self.join(wait)
 
@@ -366,7 +375,7 @@ class Uploader:
                 self.db.event("signed_in_again", "Google sign-in works again; continuing")
             except Exception:
                 ok = False
-                self._wait("auth", 15, "Google sign-in expired. Open Photo Mover > Setup and sign in again.")
+                self._wait("auth", 60, "Google sign-in expired. Open Photo Mover > Setup and sign in again.")
         elif kind == "drive":
             self._roots.clear()
             ok = True  # the scheduler re-checks the drives
@@ -470,7 +479,12 @@ class Uploader:
     def _order_sql(self) -> str:
         if self.settings.get("upload_order") == "by_folder":
             return "f.source_id, f.relpath"
-        return "(f.media_kind='video'), f.size, f.id"
+        # Photos first, small to large, then videos (spec). Within each size band, files of the
+        # same album go together so album-adds go in full batches of 50 (each call costs a request).
+        band = ("CASE WHEN f.size < 1000000 THEN 0 WHEN f.size < 3000000 THEN 1 WHEN f.size < 8000000 THEN 2 "
+                "WHEN f.size < 25000000 THEN 3 WHEN f.size < 100000000 THEN 4 WHEN f.size < 1000000000 THEN 5 "
+                "ELSE 6 END")
+        return f"(f.media_kind='video'), {band}, f.album_id, f.size, f.id"
 
     def _refill(self) -> bool:
         """Load the next candidates into the in-memory queue. False if there is nothing to do."""
@@ -495,12 +509,15 @@ class Uploader:
                 out.append(self._part_unit(dict(f), dict(r)))
         # 2) files
         todo = planner.todo_where(self.settings, include_failed=False)
+        skip_ids = [k[1] for k in busy if k[0] == "file"] + [
+            k[1] for k, t in self._not_before.items() if k[0] == "file" and t > now]
+        skip_sql = (f"AND f.id NOT IN ({','.join(str(int(i)) for i in skip_ids)}) " if skip_ids else "")
         rows = self.db.query(
             f"SELECT f.*, s.volume_uuid, s.root_relpath AS src_root FROM files f JOIN sources s "
             f"ON s.id=f.source_id WHERE {planner.ACTIVE} AND {todo} AND f.status <> 'uploaded_bytes' "
             f"AND f.source_id IN ({ids}) AND NOT EXISTS (SELECT 1 FROM parts p WHERE p.file_id=f.id "
             f"AND f.status='uploading') "
-            f"ORDER BY (f.status='uploading') DESC, {self._order_sql()} LIMIT 400")
+            f"{skip_sql}ORDER BY (f.status='uploading') DESC, {self._order_sql()} LIMIT 400")
         for r in rows:
             k = ("file", r["id"])
             if k in busy or self._not_before.get(k, 0) > now:
@@ -534,7 +551,7 @@ class Uploader:
     # ------------------------------------------------------------------ scheduling
     def _schedule(self) -> bool:
         started = False
-        if len(self._create_q) > 500:  # Google isn't taking items right now; don't pile up tokens
+        if len(self._create_q) > CREATE_QUEUE_CAP:  # Google isn't taking items now; don't pile up tokens
             return False
         while len(self._inflight) < max(1, self.concurrency) and not self._pause.is_set():
             with self._lock:
@@ -957,14 +974,24 @@ class Uploader:
                            "when it's back.")
                 return
         if e.kind == "rate":
+            # Per-minute limit: slow down. Not the file's fault, so no attempt is counted.
             self.concurrency = max(1, self.concurrency - 1)
+            self._requeue_soft(u)
+            self._defer(u, max(30.0, e.retry_after or 0))
+            return
         if e.kind == "not_found":
-            # Resumable session gone: clear it, start again (not the file's fault).
+            # Resumable session gone: clear it and start again. The first time isn't the file's
+            # fault; if it keeps happening it counts as a failed attempt (so it can't loop forever).
+            had_session = bool((u.part or u.row).get("session_url"))
             if u.kind == "file":
                 self._upd_file(u.id, session_url=None, bytes_sent=0)
             else:
                 self._upd_part(u.id, session_url=None, bytes_sent=0)
-            self._defer(u, 2)
+            if had_session:
+                (u.part or u.row)["session_url"] = None
+                self._defer(u, 2)
+            else:
+                self._fail_attempt(u, str(e))
             return
         if e.retryable:
             self._fail_attempt(u, str(e), retry_after=e.retry_after)
@@ -976,20 +1003,44 @@ class Uploader:
     def _create_running(self) -> bool:
         return self._create_thread is not None and self._create_thread.is_alive()
 
-    def _maybe_flush_creates(self) -> None:
-        with self._lock:
-            if not self._create_q or self._create_running():
-                return
-            by_album: dict[Any, int] = {}
-            for u in self._create_q:
-                by_album[u.album_id] = by_album.get(u.album_id, 0) + 1
-            oldest = min((u.token_at for u in self._create_q if u.token_at), default=time.time())
-        full = any(n >= config.BATCH_CREATE_MAX_ITEMS for n in by_album.values())
-        idle = not self._inflight and not self._queue
-        if full or time.time() - oldest > 20 or idle or self._pause.is_set():
-            self._flush_creates(force=True)
+    def _ready_albums(self) -> set[Any] | None:
+        """Albums whose waiting items should be added now (None = all of them).
 
-    def _flush_creates(self, force: bool = False, final: bool = False) -> None:
+        Each batchCreate costs one request whatever its size, so items are collected per album
+        until there are 50, or the upload has moved on to other albums, or they've waited
+        CREATE_MAX_WAIT_S. Everything is sent when the upload is idle, pausing, stopping, near the
+        daily limit or holding too many items."""
+        with self._lock:
+            if not self._create_q:
+                self.client.extra_reserve = 0
+                return set()
+            by_album: dict[Any, list[Unit]] = {}
+            for u in self._create_q:
+                by_album.setdefault(u.album_id, []).append(u)
+            active = {u.album_id for u in self._queue} | {u.album_id for u in self._inflight.values()}
+            n = len(self._create_q)
+        self.client.extra_reserve = sum(-(-len(v) // config.BATCH_CREATE_MAX_ITEMS) for v in by_album.values())
+        if (not self._inflight and not self._queue) or self._pause.is_set() or self._stop.is_set():
+            return None
+        if n > CREATE_QUEUE_CAP // 2 or self.quota.remaining(config.QUOTA_RESERVE) <= len(by_album):
+            return None
+        now = time.time()
+        ready = set()
+        for album, items in by_album.items():
+            oldest = min((u.token_at for u in items if u.token_at), default=now)
+            if (len(items) >= config.BATCH_CREATE_MAX_ITEMS or album not in active
+                    or now - oldest > CREATE_MAX_WAIT_S):
+                ready.add(album)
+        return ready
+
+    def _maybe_flush_creates(self) -> None:
+        if self._create_running():
+            return
+        ready = self._ready_albums()
+        if ready is None or ready:
+            self._flush_creates(albums=ready)
+
+    def _flush_creates(self, force: bool = False, final: bool = False, albums: set[Any] | None = None) -> None:
         if self._create_running():
             if final:
                 self._create_thread.join(timeout=600)  # type: ignore[union-attr]
@@ -1001,27 +1052,33 @@ class Uploader:
             return
         if self._waiting and self._waiting[0] == "quota" and self.quota.remaining(0) == 0:
             return  # truly out for today (uploads stop early, so creates normally still have room)
-        t = threading.Thread(target=self._create_worker, name="batch-create", daemon=True)
+        t = threading.Thread(target=self._create_worker, args=(albums,), name="batch-create", daemon=True)
         self._create_thread = t
         t.start()
         if final:
             t.join(timeout=600)
 
-    def _create_worker(self) -> None:
-        try:
-            while True:
-                with self._lock:
-                    if not self._create_q:
-                        return
-                    album = self._create_q[0].album_id
-                    batch = [u for u in self._create_q if u.album_id == album][: config.BATCH_CREATE_MAX_ITEMS]
-                    for u in batch:
-                        self._create_q.remove(u)
-                ok = self._create_batch(album, batch)
-                if not ok:
+    def _create_worker(self, albums: set[Any] | None = None) -> None:
+        """Send waiting items to Google, album by album (only `albums`, or all if None)."""
+        while True:
+            with self._lock:
+                cand = [u for u in self._create_q if albums is None or u.album_id in albums]
+                if not cand:
                     return
-        except Exception:
-            log.exception("batchCreate worker crashed")
+                album = cand[0].album_id
+                batch = [u for u in cand if u.album_id == album][: config.BATCH_CREATE_MAX_ITEMS]
+                for u in batch:
+                    self._create_q.remove(u)
+            try:
+                ok = self._create_batch(album, batch)
+            except Exception as e:
+                # Unexpected (disk full, database busy...): keep the items and try again later.
+                log.exception("batchCreate worker crashed")
+                self._put_back(batch)
+                self._create_failed(f"{type(e).__name__}: {e}")
+                return
+            if not ok:
+                return
 
     def _album_google_id(self, album_id: int | None) -> str | None:
         if album_id is None or self.settings.get("album_mode") == "flat":
@@ -1064,10 +1121,33 @@ class Uploader:
             u.create_tries += 1
         try:
             results = self.client.batch_create([(u.token or "", u.name) for u in batch], gid)
-        except (ApiError, QuotaExhausted, AuthError) as e:
+        except ApiError as e:
+            if e.kind in ("client", "not_found") and gid is not None and album_id is not None:
+                # Most likely the album was deleted or changed in Google Photos during the run:
+                # forget it; the next try creates it again (or adds the items without an album).
+                with self.db.write() as c:
+                    c.execute("UPDATE albums SET google_album_id=NULL, last_error=? WHERE id=?",
+                              (str(e)[:300], album_id))
+                self.db.event("album_reset", f"Google refused to add items to album {album_id} ({e}); "
+                              "it will be created again", level="warning")
+                self._put_back(batch)
+                return self._create_failed(str(e))
+            if e.kind in ("client", "not_found"):
+                # Google rejects the whole batch: count it against each item (in the ledger) and
+                # upload them again; an item that keeps failing ends as 'failed' with the reason.
+                for u in batch:
+                    self._requeue(u, f"Google could not add the item: {e}")
+                    self._fail_attempt(u, f"Google could not add the item: {e}", reason="rejected_by_google",
+                                       cap=MAX_CREATE_TRIES)
+                return self._create_failed(str(e))
             self._put_back(batch)
             self._create_error(e)
             return False
+        except (QuotaExhausted, AuthError) as e:
+            self._put_back(batch)
+            self._create_error(e)
+            return False
+        self._create_fail_streak = 0
         done_entries = []
         for u, r in zip(batch, results, strict=True):
             if r.ok and r.media_item_id:
@@ -1106,9 +1186,21 @@ class Uploader:
                 self._wait("blocked", 300, f"Google refused to add items ({e.args[0][:200]}). Press Resume "
                            "after fixing it.")
             else:
-                self._note_error()
-                log.warning("batchCreate failed (%s); will retry", e)
-                time.sleep(min(60.0, backoff_seconds(2, e.retry_after)))
+                self._create_failed(str(e), e.retry_after)
+
+    def _create_failed(self, why: str, retry_after: float | None = None) -> bool:
+        """A failed album-add that isn't quota/sign-in. Back off; after several in a row, stop
+        and ask for attention instead of retrying forever. Always returns False (stop for now)."""
+        self._note_error()
+        self._create_fail_streak += 1
+        log.warning("Adding items to Google Photos failed (%s); attempt %d", why, self._create_fail_streak)
+        if self._create_fail_streak >= CREATE_FAIL_BLOCK:
+            self._create_fail_streak = 0
+            self._wait("blocked", 600, f"Google keeps refusing to add uploaded items to albums ({why[:200]}). "
+                       "Retrying every 10 minutes; press Resume to retry now.")
+        else:
+            time.sleep(min(120.0, backoff_seconds(self._create_fail_streak + 1, retry_after)))
+        return False
 
     def _mark_done(self, u: Unit, media_id: str) -> None:
         with self.db.write():

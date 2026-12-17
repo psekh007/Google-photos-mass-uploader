@@ -76,8 +76,10 @@ contradicts the spec's hard rules; each can be changed in Settings or with a sma
 - **Albums:** one album per folder, named after the folder path below the source folder (e.g. "Family/2012
   Christmas"). The same folder name on two drives goes into the same album. Folders with more than 19,500 items
   (Google's limit is 20,000) become "Name (Part 1)", "Name (Part 2)". Settings → *No albums* turns this off.
-- **Order:** photos first, small to large, then videos, so the count goes up fast and the daily limit is used on
-  photos first. Settings → *Folder by folder* changes this.
+- **Order:** photos first, small to large, then videos (spec). Sizes are grouped in bands (under 1 MB, 1–3 MB,
+  3–8 MB, …) and within a band files of the same folder go together, so items are added to albums in full batches
+  of 50 (each album-add costs one of the 10,000 daily requests whatever its size). Settings → *Folder by folder*
+  changes this.
 - **Account confirmation** is tied to the exact email. Signing in with a different account requires confirming
   again. A warning shows if the account isn't `@studentrelief.ca` (Settings → Account).
 
@@ -104,3 +106,31 @@ contradicts the spec's hard rules; each can be changed in Settings or with a sma
   against the same fake server, so it also works on the Mac without touching the real account.
 - **Not tested:** the real Google API, a real Mac (Keychain prompts, caffeinate, diskutil, notifications). That's why
   README has a "first real run" with a small folder.
+
+
+## Fixed after the independent review (Milestones 2–5)
+
+A separate review of the code found these; all are fixed and have tests:
+- **Work folder could delete files** if set to a folder that holds other files (e.g. `~/PhotoMover`, `/Volumes`, or
+  `/volumes/...` typed in lower case). Now a custom work folder always gets its own `PhotoMover-work` subfolder,
+  external drives are refused whatever the letter case, and cleanup only deletes files Photo Mover named itself,
+  in its own two subfolders, never following links.
+- **An album deleted in Google Photos during the run** made adding items fail forever (and use up the daily quota).
+  Now the album is created again; a batch Google keeps rejecting is counted per file and ends as "failed" with the
+  reason; repeated failures pause with "Needs attention" instead of retrying endlessly.
+- **Album-adds were sent in small batches** (about 2 items per call instead of up to 50), wasting a third or more of
+  the daily quota. Now they are collected per album (see "Order" above). Uploads also keep back enough of the daily
+  quota to add everything already uploaded.
+- **Logs:** some libraries logged OAuth codes and upload session URLs at debug level. They are now silenced and the
+  redaction filter covers more patterns.
+- Terminal `upload`/`verify` now make hourly backups; Stop no longer cuts an album-add mid-way; Google's per-minute
+  rate limit slows down instead of counting as a failed try; the Keychain is read once per sign-in (a Keychain prompt
+  can't stall uploads); the self-test can't run during an upload.
+
+**Open questions (need a real upload to settle):**
+- Google's upload guide now lists **20 GB** as the maximum video size; the app still splits videos over **10 GB** (the
+  limit given in the spec). Splitting is lossless, so this is safe, just more pieces than needed. After one real test
+  with an 11–19 GB video, `MAX_VIDEO_BYTES` in `photomover/config.py` can be raised.
+- Big videos are uploaded in 256 MB pieces, and the app counts each piece as one request. If Google doesn't count
+  them, the app stops each day slightly early. Settings → *chunk size* is not exposed in the UI; `chunk_mb` can be
+  raised if needed.

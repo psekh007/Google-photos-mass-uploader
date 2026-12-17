@@ -252,6 +252,9 @@ class PhotosClient:
                  endpoints: dict[str, str] | None = None, timeout_read: float = 180.0) -> None:
         self.ep = endpoints or config.api_endpoints()
         self.get_token = token_provider
+        # Set by the uploader: one request per album with items waiting to be added, so uploads
+        # always leave enough of today's quota to add what was already uploaded.
+        self.extra_reserve = 0
         self.quota = quota
         self._timeout_read = timeout_read
         self._lock = threading.Lock()
@@ -352,7 +355,7 @@ class PhotosClient:
             return file_body(path, 0, size, transfer, throttle, stop)
 
         resp = self._request("POST", self.ep["photos"] + "/uploads", headers=headers, body_factory=body,
-                             reserve=config.QUOTA_RESERVE)
+                             reserve=config.QUOTA_RESERVE + self.extra_reserve)
         if resp.status_code >= 400:
             raise classify_response(resp)
         token = resp.text.strip()
@@ -370,7 +373,8 @@ class PhotosClient:
             "X-Goog-Upload-Protocol": "resumable",
             "X-Goog-Upload-Raw-Size": str(size),
         }
-        resp = self._request("POST", self.ep["photos"] + "/uploads", headers=headers, reserve=config.QUOTA_RESERVE)
+        resp = self._request("POST", self.ep["photos"] + "/uploads", headers=headers,
+                             reserve=config.QUOTA_RESERVE + self.extra_reserve)
         if resp.status_code >= 400:
             raise classify_response(resp)
         url = resp.headers.get("x-goog-upload-url")
@@ -416,7 +420,7 @@ class PhotosClient:
         to = httpx.Timeout(connect=30.0, read=600.0 if finalize else self._timeout_read, write=120.0,
                            pool=120.0)
         resp = self._request("POST", session_url, headers=headers, body_factory=body, timeout=to,
-                             reserve=config.QUOTA_RESERVE // 2)
+                             reserve=config.QUOTA_RESERVE // 2 + self.extra_reserve)
         if resp.status_code >= 400:
             raise classify_response(resp)
         if finalize:

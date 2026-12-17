@@ -197,21 +197,60 @@ def test_remove_work_file_refuses_outside_work_dir(tmp_path):
     outside.write_bytes(b"keep me")
     fixers.remove_work_file(str(outside), SETTINGS)
     assert outside.exists()
-    inside = fixers.work_dir(SETTINGS) / "x.tmp"
+    (fixers.work_dir(SETTINGS) / "datefix").mkdir(exist_ok=True)
+    inside = fixers.work_dir(SETTINGS) / "datefix" / "12_x.jpg"
     inside.write_bytes(b"x")
     fixers.remove_work_file(str(inside), SETTINGS)
     assert not inside.exists()
+    # Something in the work folder that Photo Mover didn't name is left alone.
+    other = fixers.work_dir(SETTINGS) / "notes.txt"
+    other.write_bytes(b"x")
+    fixers.remove_work_file(str(other), SETTINGS)
+    assert other.exists()
 
 
-def test_work_dir_never_on_external_volume(tmp_path):
-    wd = fixers.work_dir({"work_dir": "/Volumes/Archive/work"})
-    assert wd == config.work_dir_default()
+@pytest.mark.parametrize("bad", ["/Volumes/Archive/work", "/volumes/Archive/work", "/VOLUMES", "/Volumes", "/"])
+def test_work_dir_never_on_external_volume(bad):
+    assert fixers.work_dir_problem(Path(bad)) is not None
+    assert fixers.work_dir({"work_dir": bad}) == config.work_dir_default()
+
+
+def test_custom_work_dir_gets_dedicated_subfolder(tmp_path):
+    wd = fixers.work_dir({"work_dir": str(tmp_path / "mine")})
+    assert wd == tmp_path / "mine" / fixers.WORK_SUBDIR
+
+
+@pytest.mark.parametrize("choice", ["HOME", "PMHOME", "SRC_PARENT"])
+def test_dangerous_work_dir_choices_never_delete_user_files(db, tmp_path, pm_home, choice):
+    """Review finding: work_dir=~/PhotoMover or a folder holding photos used to be wiped by cleanup."""
+    base = {"HOME": tmp_path, "PMHOME": pm_home, "SRC_PARENT": tmp_path / "photos"}[choice]
+    precious = [base / "IMG_1.JPG", base / "datefix" / "IMG_2.JPG", base / "video" / "clip.mov",
+                base / "sub" / "deep" / "1_old.jpg", pm_home / "client_secret.json"]
+    for p in precious:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"precious")
+    s = {**SETTINGS, "work_dir": str(base)}
+    fixers.clean_orphans(db, s)
+    for p in precious:
+        fixers.remove_work_file(str(p), s)
+    assert all(p.exists() for p in precious)
+    assert fixers.work_dir(s).name == fixers.WORK_SUBDIR
+
+
+def test_clean_orphans_skips_symlinks(db, tmp_path):
+    wd = fixers.work_dir(SETTINGS)
+    (wd / "video").mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "precious.mov"
+    target.write_bytes(b"x")
+    (wd / "video" / "5_split_1.mov").symlink_to(target)
+    fixers.clean_orphans(db, SETTINGS)
+    assert target.exists()
 
 
 def test_clean_orphans(db):
     wd = fixers.work_dir(SETTINGS)
     (wd / "datefix").mkdir(parents=True, exist_ok=True)
-    stray = wd / "datefix" / "old_copy.jpg"
+    stray = wd / "datefix" / "77_old_copy.jpg"
     stray.write_bytes(b"x")
     assert fixers.clean_orphans(db, SETTINGS) == 1 and not stray.exists()
 

@@ -403,7 +403,11 @@ def cmd_upload(args: argparse.Namespace) -> int:
             okp, err = checklist.apply_pmset(db)
             if not okp:
                 print("Disk-sleep setting not changed:", err)
+        from .db import BackupTimer
+
         client = _client(db, auth)
+        timer = BackupTimer(db)
+        timer.start()
         up = uploader.Uploader(db, client, auth, notify=Notifier(db), account=auth.email)
         prev = signal.getsignal(signal.SIGINT)
 
@@ -430,11 +434,13 @@ def cmd_upload(args: argparse.Namespace) -> int:
                     sys.stderr.flush()
                     last = line
         finally:
+            timer.stop()
             signal.signal(signal.SIGINT, prev)
             if db.get_kv("pmset_previous"):
                 checklist.restore_pmset(db)
             client.close()
         sys.stderr.write("\n")
+        db.backup("cli", only_if_changed=False)
         print(f"Upload ended ({up.stop_reason}).")
         _print_summary(db)
         return 0
@@ -454,11 +460,17 @@ def cmd_verify(_: argparse.Namespace) -> int:
         if not ok:
             print("Can't verify yet:", why)
             return 2
+        from .db import BackupTimer
+
         client = _client(db, auth)
+        timer = BackupTimer(db)
+        timer.start()
         try:
             r = verify.verify(db, client)
         finally:
+            timer.stop()
             client.close()
+            db.backup("cli", only_if_changed=False)
         print("Checked:", r)
         fs = verify.final_summary(db)
         print(fs["message"])

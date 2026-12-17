@@ -16,6 +16,7 @@ import datetime as dt
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -23,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import config, media
+from . import config, mac, media
 from .db import Database, now_iso
 
 log = logging.getLogger("photomover.fixers")
@@ -48,15 +49,61 @@ class NeedSpace(Exception):
 # ---------------------------------------------------------------------------- work folder & space
 
 
+WORK_SUBDIR = "PhotoMover-work"
+WORK_KINDS = ("datefix", "video")  # the only subfolders Photo Mover ever writes or cleans
+_WORK_FILE = re.compile(r"^\d+_")
+
+
+def work_dir_problem(path: Path) -> str | None:
+    """Why `path` must not be used as the work folder, or None if it's fine.
+
+    Derived files go on the Mac's internal disk only (spec rule 1). Compared case-insensitively
+    because macOS volumes usually are ('/volumes/Drive' is '/Volumes/Drive')."""
+    try:
+        r = Path(os.path.realpath(path.expanduser()))
+    except OSError as e:
+        return f"can't use that folder: {e}"
+    low = str(r).lower().rstrip("/") + "/"
+    if not r.is_absolute():
+        return "must be a full path like /Users/you/PhotoWork"
+    if low.startswith("/volumes/") or low == "/volumes/":
+        return "must be on this Mac's internal disk, not an external drive (/Volumes/...)"
+    for bad in ("/", "/system/", "/library/", "/applications/", "/private/", "/usr/", "/bin/", "/sbin/",
+                "/etc/", "/var/", "/tmp/"):
+        if low == bad:
+            return "pick a folder inside your home folder"
+    if mac.IS_MAC and r.is_mount() and str(r) != "/":
+        return "that is a separate disk; pick a folder on the Mac's internal disk"
+    return None
+
+
 def work_dir(settings: dict[str, Any]) -> Path:
+    """The work folder. A custom choice always gets its own dedicated subfolder, so Photo Mover
+    can never clean up anything it didn't create."""
     custom = str(settings.get("work_dir") or "").strip()
-    p = Path(custom).expanduser() if custom else config.work_dir_default()
-    if str(p.resolve()).startswith("/Volumes/"):
-        # Spec: derived files go on the Mac's internal disk. Refuse anything under /Volumes.
-        log.warning("Work folder %s is on an external volume; using the default instead", p)
-        p = config.work_dir_default()
+    p = config.work_dir_default()
+    if custom:
+        base = Path(custom).expanduser()
+        why = work_dir_problem(base)
+        if why:
+            log.warning("Work folder %s can't be used (%s); using the default instead", custom, why)
+        else:
+            p = base / WORK_SUBDIR
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _in_work(path: Path, wd: Path) -> bool:
+    """path is a regular Photo Mover file in <wd>/datefix or <wd>/video (case-insensitive check)."""
+    try:
+        rp = Path(os.path.realpath(path))
+        rwd = Path(os.path.realpath(wd))
+    except OSError:
+        return False
+    if work_dir_problem(rwd) is not None:
+        return False
+    return (rp.parent.name in WORK_KINDS and str(rp.parent.parent).lower() == str(rwd).lower()
+            and bool(_WORK_FILE.match(rp.name)) and not str(rp).lower().startswith("/volumes/"))
 
 
 def dir_size(p: Path) -> int:
@@ -99,37 +146,47 @@ def release_space(needed: int) -> None:
 
 
 def remove_work_file(path: str | None, settings: dict[str, Any]) -> None:
-    """Delete a derived file - but only if it really is inside the work folder."""
+    """Delete a derived file - but only if it really is one of ours inside the work folder."""
     if not path:
         return
     try:
-        p = Path(path).resolve()
-        wd = work_dir(settings).resolve()
-        if wd in p.parents and not str(p).startswith("/Volumes/"):
+        p = Path(path)
+        if _in_work(p, work_dir(settings)) and not p.is_symlink():
             p.unlink(missing_ok=True)
         else:
-            log.error("Refusing to delete %s: not inside the work folder", path)
+            log.error("Refusing to delete %s: not a Photo Mover file in the work folder", path)
     except OSError:
         log.debug("could not remove %s", path, exc_info=True)
 
 
 def clean_orphans(db: Database, settings: dict[str, Any]) -> int:
-    """Delete work-folder files the ledger no longer needs (after done / crashes)."""
+    """Delete work-folder files the ledger no longer needs (after done / crashes).
+
+    Only looks at files directly inside <work>/datefix and <work>/video whose names Photo Mover
+    made ('<id>_...'). Never recurses, never follows links, never touches anything else."""
     wd = work_dir(settings)
-    keep = {r[0] for r in db.query("SELECT upload_path FROM files WHERE upload_path IS NOT NULL "
-                                   "AND status IN ('uploading','queued')")}
-    keep |= {r[0] for r in db.query("SELECT work_path FROM parts WHERE work_path IS NOT NULL "
-                                    "AND status IN ('pending','uploading')")}
+    keep = {os.path.realpath(r[0]) for r in db.query(
+        "SELECT upload_path FROM files WHERE upload_path IS NOT NULL AND status IN ('uploading','queued')")}
+    keep |= {os.path.realpath(r[0]) for r in db.query(
+        "SELECT work_path FROM parts WHERE work_path IS NOT NULL AND status IN ('pending','uploading')")}
     n = 0
-    for root, _d, files in os.walk(wd):
-        for f in files:
-            p = os.path.join(root, f)
-            if p not in keep:
-                try:
-                    os.unlink(p)
-                    n += 1
-                except OSError:
-                    pass
+    for kind in WORK_KINDS:
+        d = wd / kind
+        if d.is_symlink() or not d.is_dir():
+            continue
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            p = Path(e.path)
+            try:
+                if not e.is_file(follow_symlinks=False) or os.path.realpath(p) in keep or not _in_work(p, wd):
+                    continue
+                os.unlink(p)
+                n += 1
+            except OSError:
+                pass
     return n
 
 

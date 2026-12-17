@@ -195,6 +195,7 @@ class AuthManager:
         self._pending: dict[str, Pending] = {}
         self._access: tuple[str, float] | None = None  # (token, expires_at monotonic)
         self.last_error: str | None = None
+        self._refresh_cache: tuple[str, str] | None = None
 
     # -- client
     def client(self) -> dict[str, Any]:
@@ -313,6 +314,9 @@ class AuthManager:
                             "again and allow 'See your primary Google Account email address'.")
         cid = self.client_id()
         self.store.set(cid, refresh)
+        with self._lock:
+            self._refresh_cache = (cid, refresh)
+            self._access = None
         previous = self.email
         self.db.set_kv("account_email", email)
         self.db.set_kv("account_scopes", sorted(granted))
@@ -349,6 +353,7 @@ class AuthManager:
             self.store.delete(cid)
         with self._lock:
             self._access = None
+            self._refresh_cache = None
         for k in ("account_email", "account_scopes", "confirmed_account", "confirmed_at"):
             self.db.set_kv(k, None)
         self.db.event("signed_out", "Signed out of Google")
@@ -360,7 +365,14 @@ class AuthManager:
                 return self._access[0]
             cid = self.client_id()
             inst = self.client()["installed"]
-            refresh = self.store.get(cid)
+            # Read the Keychain once per sign-in and keep the token in memory: a Keychain prompt
+            # (e.g. after a Python update) must not stall every upload thread each hour.
+            if self._refresh_cache and self._refresh_cache[0] == cid:
+                refresh = self._refresh_cache[1]
+            else:
+                refresh = self.store.get(cid)
+                if refresh:
+                    self._refresh_cache = (cid, refresh)
             if not refresh:
                 raise AuthError("signed_out", "Not signed in to Google.")
             try:
@@ -376,9 +388,12 @@ class AuthManager:
             if r.status_code >= 400 or "access_token" not in data:
                 err = str(data.get("error") or r.status_code)
                 if err in ("invalid_grant", "unauthorized_client", "invalid_client"):
+                    self._refresh_cache = None  # re-read the Keychain next time (maybe signed in again)
+                    first = self.last_error is None
                     self.last_error = ("Google sign-in expired or was revoked. Sign in again (if this keeps "
                                        "happening, check the consent screen is 'Internal' - SETUP.md step 3).")
-                    self.db.event("signed_out", self.last_error, level="error")
+                    if first:
+                        self.db.event("signed_out", self.last_error, level="error")
                     raise AuthError("signed_out", self.last_error)
                 raise AuthError("network", f"Google refused to refresh the sign-in ({err}); will retry.")
             tok = str(data["access_token"])

@@ -21,6 +21,8 @@ _TOKEN_PATTERNS = [
     re.compile(r"(?i)(bearer\s+)[0-9A-Za-z_\-\.=]+"),
     re.compile(r"(?i)((?:access|refresh)_token[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+"),
     re.compile(r"(?i)(client_secret[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+"),
+    re.compile(r"(?i)((?<![A-Za-z_])(?:id_token|code_verifier|code|upload_id|state)[\"']?\s*[:=]\s*[\"']?)[^\s\"',}&]+"),
+    re.compile(r"eyJ[0-9A-Za-z_\-]+\.[0-9A-Za-z_\-]+\.[0-9A-Za-z_\-]*"),  # JWTs (id tokens)
 ]
 
 _configured = False
@@ -77,7 +79,10 @@ def setup(verbose: bool = False, console: bool = True) -> None:
         ch.addFilter(RedactingFilter())
         root.addHandler(ch)
 
-    for noisy in ("PIL", "uvicorn.access", "asyncio", "multipart"):
+    # These libraries log request URLs/bodies (OAuth codes, token responses, upload session URLs)
+    # at DEBUG/INFO. They never reach the log; our own code logs what matters.
+    for noisy in ("PIL", "uvicorn.access", "asyncio", "multipart", "requests_oauthlib", "oauthlib",
+                  "urllib3", "httpx", "httpcore", "google_auth_oauthlib", "google.auth", "keyring"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
     def _excepthook(exc_type, exc, tb):  # type: ignore[no-untyped-def]

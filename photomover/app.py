@@ -219,7 +219,7 @@ def create_app(st: AppState) -> FastAPI:
             return JSONResponse({"error": "forbidden host"}, status_code=403)
         if request.url.path == "/oauth/callback":
             return await call_next(request)  # protected by the single-use OAuth state instead
-        tok = request.query_params.get("t") or request.cookies.get(COOKIE) or request.headers.get("x-pm-token")
+        tok = request.query_params.get("t") or request.cookies.get(f"{COOKIE}_{st.port}") or request.headers.get("x-pm-token")
         if not tok or not secrets.compare_digest(tok, st.token):
             if request.url.path in ("/", "/index.html"):
                 return HTMLResponse(
@@ -233,7 +233,7 @@ def create_app(st: AppState) -> FastAPI:
             log.exception("Unhandled error on %s", request.url.path)
             return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
         if request.query_params.get("t"):
-            resp.set_cookie(COOKIE, st.token, httponly=True, samesite="strict")
+            resp.set_cookie(f"{COOKIE}_{st.port}", st.token, httponly=True, samesite="strict")
         resp.headers["Cache-Control"] = "no-store"
         return resp
 
@@ -347,6 +347,8 @@ def create_app(st: AppState) -> FastAPI:
 
     @app.post("/api/selftest")
     async def api_selftest() -> dict[str, Any]:
+        if st.uploading:
+            raise HTTPException(409, "Stop the upload before running the self-test.")
         def job(cancel: threading.Event, progress: scanner.Progress) -> Any:
             progress.set(phase="selftest", message="Running self-test")
             r = doctor.run_selftest()
@@ -742,8 +744,11 @@ def validate_setting(k: str, v: Any) -> tuple[str | None, Any]:
         return "invalid format", v
     if k == "work_dir" and v:
         pth = Path(v).expanduser()
-        if not pth.is_absolute() or str(pth).startswith("/Volumes/"):
-            return "must be a folder on this Mac's internal disk (not /Volumes/...)", v
+        if not pth.is_absolute():
+            return "must be a full path like /Users/you/PhotoWork", v
+        why = fixers.work_dir_problem(pth)
+        if why:
+            return why, v
     return None, v
 
 
