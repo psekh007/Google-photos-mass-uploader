@@ -110,7 +110,7 @@ def build(db: Database, auth: Any, sources: list[dict[str, Any]], client: Any = 
         tools.append("ffmpeg (videos over 10 GB)")
     items.append(Item("tools", "Helper tools", "ok" if not tools else "warn",
                       "exiftool and ffmpeg found" if not tools else
-                      "Missing: " + ", ".join(tools) + ". In Terminal: brew install exiftool ffmpeg"))
+                      "Missing: " + ", ".join(tools) + ". Quit and start Photo Mover again while online; it installs them automatically."))
     if quota is not None:
         q = quota.snapshot()
         items.append(Item("quota", "Google daily limit", "ok" if q["remaining"] > 0 else "warn",

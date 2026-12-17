@@ -3,8 +3,9 @@
 #  Photo Mover launcher. Double-click this file in Finder to start.
 #
 #  First run: downloads a private copy of "uv" (a tool that installs the right
-#  Python and packages). Everything it installs goes into ~/PhotoMover (tools,
-#  python, venv, uv-cache); this app folder itself is never written to.
+#  Python and packages) and the helper tools exiftool and ffmpeg. Everything it
+#  installs goes into ~/PhotoMover (tools, python, venv, uv-cache); this app
+#  folder itself is never written to. Nothing needs to be installed by hand.
 #
 #  Extra commands (run from Terminal):
 #     "./Photo Mover.command" doctor      check the setup
@@ -123,17 +124,13 @@ if ! "$UV" sync --frozen --no-dev >> "$LAUNCH_LOG" 2>&1; then
     fi
 fi
 
-# ---------------------------------------------------------------- optional tools hint
-if ! command -v exiftool >/dev/null 2>&1; then
-    echo
-    echo "Tip: for full RAW/video support, install exiftool and ffmpeg:"
-    if command -v brew >/dev/null 2>&1; then
-        echo "     brew install exiftool ffmpeg"
-    else
-        echo "     1) install Homebrew from https://brew.sh   2) brew install exiftool ffmpeg"
-    fi
-    echo "     (Photo Mover works without them; the Help screen explains more.)"
+# ---------------------------------------------------------------- helper tools
+# exiftool and ffmpeg are installed automatically (checked downloads, into
+# ~/PhotoMover/tools). Photo Mover still starts if this fails.
+if [ -z "$PM_SKIP_TOOLS" ]; then
+    bash "$APP_DIR/photomover/scripts/install_tools.sh" "$TOOLS_DIR" "$LAUNCH_LOG"
 fi
+export PATH="$PATH:$TOOLS_DIR/bin:$TOOLS_DIR/Image-ExifTool-13.69"
 
 # ---------------------------------------------------------------- run
 echo

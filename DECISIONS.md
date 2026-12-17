@@ -212,3 +212,23 @@ old behaviour stays (re-upload, possible duplicates); a check costs one request 
   rejects them they end as "failed – Google Photos rejected the file" and keep the final check red. That is the
   honest answer; the report lists them.
 - Changing *minimum photo size* on a 400k ledger takes ~15 s (a spinner, no harm).
+
+## Helper tools installed automatically
+* The launcher runs `photomover/scripts/install_tools.sh` before starting the app. It installs
+  exiftool 13.69 (Perl tarball from SourceForge, exiftool.org as a fallback; runs on the Mac's built-in perl)
+  and ffmpeg/ffprobe 9.1 (signed static macOS builds from ffmpeg.martin-riedl.de, arm64 or x86_64, macOS 12+)
+  into `~/PhotoMover/tools`. Every file is pinned by SHA-256; a mismatch means it is thrown away.
+* It only runs when a tool is missing (Homebrew copies are used if present), never asks for a password,
+  and never stops the app if it fails: it says so and tries again at the next start.
+* The app looks for tools on PATH, then Homebrew, then `~/PhotoMover/tools` (`media.find_tool`).
+
+## Simple view (default) and detailed view
+* The UI opens in a simple view for a non-technical person: one card with the single next step
+  (set up Google → choose folder → look through photos → move → check), a progress ring, three step
+  cards and three totals. The original screens are the "Detailed view"; the choice is kept in the
+  browser (localStorage). Opening any detailed screen (a report link, "Sign in again") switches views.
+* No new backend logic: the simple view uses the same state stream and endpoints. Choosing a folder in
+  the simple view starts the scan straight away (one click less); everything else is an explicit click.
+* Buttons carry an action name and read the current state when clicked, so a button kept across the
+  once-a-second refresh never acts on old data. Problem banners (drive missing, sign-in, Google
+  storage) show in both views; the exiftool tip and the technical "job finished" toasts only in detailed.

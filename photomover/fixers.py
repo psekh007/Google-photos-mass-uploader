@@ -246,7 +246,7 @@ def make_date_copy(row: Any, src: str, settings: dict[str, Any], cancel: threadi
     """Copy src into the work folder with the inferred date written in. Returns the copy's path."""
     exe = media.exiftool_path()
     if not exe:
-        raise FixError("exiftool is not installed (brew install exiftool)")
+        raise FixError("exiftool is not installed (start Photo Mover with 'Photo Mover.command' while online and it installs itself)")
     ext = (row["ext"] or "").lower()
     when = exif_datetime(row["capture_date"], row["date_precision"])
     dest_dir = work_dir(settings) / "datefix"
@@ -286,10 +286,7 @@ def make_date_copy(row: Any, src: str, settings: dict[str, Any], cancel: threadi
 
 
 def ffmpeg_path() -> str | None:
-    for c in (shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
-        if c and os.path.exists(c):
-            return c
-    return None
+    return media.find_tool("ffmpeg")
 
 
 def probe_duration(src: str) -> float | None:
@@ -325,7 +322,7 @@ def plan_parts(db: Database, frow: Any, src: str, action: str) -> int:
     if action not in ("split", "reencode"):
         raise FixError(f"unknown fix action {action}")
     if not ffmpeg_path():
-        raise FixError("ffmpeg is not installed (brew install ffmpeg)")
+        raise FixError("ffmpeg is not installed (start Photo Mover with 'Photo Mover.command' while online and it installs itself)")
     dur = frow["duration"] or probe_duration(src)
     if not dur or dur <= 0:
         raise FixError("could not read the video's length (ffprobe)")
@@ -367,7 +364,7 @@ def make_part(frow: Any, part: Any, src: str, settings: dict[str, Any],
               cancel: threading.Event | None = None) -> str:
     exe = ffmpeg_path()
     if not exe:
-        raise FixError("ffmpeg is not installed (brew install ffmpeg)")
+        raise FixError("ffmpeg is not installed (start Photo Mover with 'Photo Mover.command' while online and it installs itself)")
     dest_dir = work_dir(settings) / "video"
     dest_dir.mkdir(parents=True, exist_ok=True)
     name = part_name(os.path.basename(frow["relpath"]), part)

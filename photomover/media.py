@@ -82,24 +82,38 @@ _EXIF_DATE_TAGS = (
 )
 
 
-def exiftool_path() -> str | None:
-    p = shutil.which("exiftool")
+EXIFTOOL_DIR = "Image-ExifTool-13.69"   # must match photomover/scripts/install_tools.sh
+
+
+def tool_dirs() -> list[Path]:
+    """Folders the launcher installs helper tools into (checked after Homebrew's)."""
+    out: list[Path] = []
+    for base in (config.home_dir() / "tools", Path.home() / "PhotoMover" / "tools"):
+        for d in (base / "bin", base / EXIFTOOL_DIR):
+            if d not in out:
+                out.append(d)
+    return out
+
+
+def find_tool(name: str) -> str | None:
+    """Find a helper program: PATH, then Homebrew, then Photo Mover's own tools folder."""
+    p = shutil.which(name)
     if p:
         return p
-    for cand in ("/opt/homebrew/bin/exiftool", "/usr/local/bin/exiftool"):
-        if os.access(cand, os.X_OK):
-            return cand
+    cands = [Path("/opt/homebrew/bin") / name, Path("/usr/local/bin") / name]
+    cands += [d / name for d in tool_dirs()]
+    for cand in cands:
+        if os.access(cand, os.X_OK) and cand.is_file():
+            return str(cand)
     return None
+
+
+def exiftool_path() -> str | None:
+    return find_tool("exiftool")
 
 
 def ffprobe_path() -> str | None:
-    p = shutil.which("ffprobe")
-    if p:
-        return p
-    for cand in ("/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"):
-        if os.access(cand, os.X_OK):
-            return cand
-    return None
+    return find_tool("ffprobe")
 
 
 def meta_from_exiftool_record(rec: dict[str, Any]) -> Meta:
@@ -524,7 +538,5 @@ def describe_tools() -> dict[str, Any]:
         "exiftool": et,
         "exiftool_version": ExifTool(et).version() if et else None,
         "ffprobe": ff,
-        "ffmpeg": shutil.which("ffmpeg") or (
-            "/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").exists() else None
-        ),
+        "ffmpeg": find_tool("ffmpeg"),
     }

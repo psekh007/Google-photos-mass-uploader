@@ -1,0 +1,69 @@
+"""The launcher's helper-tool installer must never block Photo Mover."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from photomover import fixers, media
+
+SCRIPT = Path(__file__).resolve().parent.parent / "photomover" / "scripts" / "install_tools.sh"
+
+
+def test_script_syntax():
+    subprocess.run(["bash", "-n", str(SCRIPT)], check=True)
+
+
+def test_version_matches_app_lookup():
+    text = SCRIPT.read_text()
+    ver = re.search(r'EXIF_VER="([^"]+)"', text).group(1)
+    assert media.EXIFTOOL_DIR == f"Image-ExifTool-{ver}"
+    launcher = (SCRIPT.parent.parent.parent / "Photo Mover.command").read_text()
+    assert f"$TOOLS_DIR/{media.EXIFTOOL_DIR}" in launcher
+    assert "install_tools.sh" in launcher
+    for sha in re.findall(r'_SHA="([^"]*)"', text):
+        assert re.fullmatch(r"[0-9a-f]{64}", sha)
+
+
+def test_offline_install_fails_softly(tmp_path):
+    env = dict(os.environ, PM_TOOLS_FORCE="1", PM_TOOLS_ANY_OS="1",
+               HTTPS_PROXY="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9",
+               HTTP_PROXY="http://127.0.0.1:9", http_proxy="http://127.0.0.1:9")
+    r = subprocess.run(["bash", str(SCRIPT), str(tmp_path / "tools"), str(tmp_path / "log")],
+                       env=env, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0
+    assert "no internet" in r.stdout
+    assert r.stdout.count("\n") <= 2  # one short note, not one per download
+    assert not (tmp_path / "tools" / media.EXIFTOOL_DIR).exists()
+    assert list((tmp_path / "tools" / "bin").iterdir()) == []
+    assert not list((tmp_path / "tools").glob(".install*"))   # temp folder and lock cleaned up
+
+
+def test_second_installer_waits_its_turn(tmp_path):
+    lock = tmp_path / "tools" / ".install.lock"
+    lock.mkdir(parents=True)
+    env = dict(os.environ, PM_TOOLS_FORCE="1", PM_TOOLS_ANY_OS="1", HTTPS_PROXY="http://127.0.0.1:9")
+    r = subprocess.run(["bash", str(SCRIPT), str(tmp_path / "tools"), str(tmp_path / "log")],
+                       env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and r.stdout == ""
+    assert lock.exists()  # not ours to remove
+    assert "another install is running" in (tmp_path / "log").read_text()
+
+
+def test_app_finds_tools_in_own_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("PHOTOMOVER_HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setattr(media.shutil, "which", lambda name: None)
+    monkeypatch.setattr(media.os, "access",
+                        lambda p, m: str(p).startswith(str(tmp_path)) and os.path.exists(p))
+    assert media.exiftool_path() is None and fixers.ffmpeg_path() is None
+    (tmp_path / "tools" / "bin").mkdir(parents=True)
+    (tmp_path / "tools" / media.EXIFTOOL_DIR).mkdir()
+    for p in (tmp_path / "tools" / "bin" / "ffmpeg", tmp_path / "tools" / "bin" / "ffprobe",
+              tmp_path / "tools" / media.EXIFTOOL_DIR / "exiftool"):
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+    assert media.exiftool_path() == str(tmp_path / "tools" / media.EXIFTOOL_DIR / "exiftool")
+    assert fixers.ffmpeg_path() == str(tmp_path / "tools" / "bin" / "ffmpeg")
+    assert media.ffprobe_path() == str(tmp_path / "tools" / "bin" / "ffprobe")

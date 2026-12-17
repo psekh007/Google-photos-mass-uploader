@@ -5,6 +5,8 @@ const $ = (id) => document.getElementById(id);
 let STATE = null;
 let lastJobFinished = null;
 let planStamp = null;
+let MODE = "simple";
+try { if (localStorage.getItem("pm_mode") === "detailed") MODE = "detailed"; } catch (e) { /* private mode */ }
 
 // ------------------------------------------------------------------ helpers
 function h(tag, attrs, ...kids) {
@@ -39,7 +41,7 @@ function hdur(s) {
 function toast(msg, ms = 5000) {
   let box = document.getElementById("toasts");
   if (!box) { box = h("div", { id: "toasts" }); document.body.append(box); }
-  const t = h("div", { class: "toast" }, msg); box.append(t);
+  const t = h("div", { class: "toast", title: "Click to close", onclick: () => t.remove() }, msg); box.append(t);
   while (box.children.length > 4) box.firstChild.remove();
   setTimeout(() => t.remove(), ms);
 }
@@ -77,6 +79,12 @@ function swapKids(el, tmp) {
 // ------------------------------------------------------------------ navigation
 document.querySelectorAll("#nav button").forEach((b) => b.addEventListener("click", () => show(b.dataset.screen)));
 function show(name) {
+  if (name === "simple" || (name === "overview" && MODE === "simple")) { setMode("simple"); return; }
+  if (MODE === "simple") setMode("detailed", name); // any other screen lives in the detailed view
+  showScreen(name);
+}
+function showScreen(name) {
+  if (!document.getElementById("screen-" + name)) name = "overview";
   document.querySelectorAll("#nav button").forEach((b) => b.classList.toggle("active", b.dataset.screen === name));
   document.querySelectorAll("section.screen").forEach((s) => s.classList.toggle("active", s.id === "screen-" + name));
   if (name === "report") loadFiles(true);
@@ -113,6 +121,9 @@ let staleTab = false;
 function setConn(ok, stale) {
   if (stale && !staleTab) { staleTab = true; toast(STALE_TAB, 60000); }
   if (staleTab) ok = false;
+  const ca = $("conn-alert");
+  ca.classList.toggle("hidden", ok);
+  ca.textContent = ok ? "" : (staleTab ? STALE_TAB : "Lost contact with Photo Mover. Is its Terminal window still open? (This page reconnects by itself.)");
   $("f-conn").className = ok ? "on" : "warn";
   $("f-conn").textContent = ok ? "Connected" : (staleTab ? "Photo Mover was restarted – use the new tab" : "Lost connection – is the Terminal window open?");
 }
@@ -136,30 +147,31 @@ function render(d) {
   const bannersEl = $("banners"), banners = fresh(bannersEl);
   if (d.recovery_message) banners.append(h("div", { class: "banner" }, d.recovery_message));
   for (const src of d.sources) {
-    if (!src.connected) banners.append(h("div", { class: "banner info" },
+    if (!src.connected) banners.append(h("div", { class: "banner info adv" },
       `Drive "${src.volume_name_at_add}" is not connected. Plug it in — Photo Mover recognizes it automatically.`));
-    else if (!src.readable) banners.append(h("div", { class: "banner bad" }, src.message));
+    else if (!src.readable) banners.append(h("div", { class: "banner bad adv" }, src.message));
   }
   if (job.last && !job.running && job.last.finished_at !== lastJobFinished) {
-    if (lastJobFinished !== null) toast(job.last.message, 8000);
+    // The simple view shows the outcome on its main card; the technical one-liner is for the detailed view.
+    if (lastJobFinished !== null && (MODE !== "simple" || !job.last.ok)) toast(job.last.message, 8000);
     lastJobFinished = job.last.finished_at;
   }
   if (job.last && !job.running && !job.last.ok && job.last.kind === "scan")
-    banners.append(h("div", { class: "banner bad" }, job.last.message,
+    banners.append(h("div", { class: "banner bad adv" }, job.last.message,
       h("div", { class: "small muted" }, "Open Help & diagnostics → Run checks if this keeps happening.")));
   if (d.account && d.account.email && !d.account.domain_ok)
-    banners.append(h("div", { class: "banner bad" }, `You're signed in as ${d.account.email}, which is not a @${d.account.expected_domain} account. Sign out and sign in with the right account (Google account screen).`));
+    banners.append(h("div", { class: "banner bad adv" }, `You're signed in as ${d.account.email}, which is not a @${d.account.expected_domain} account. Sign out and sign in with the right account (Google account screen).`));
   if (d.account && d.account.error && !d.account.signed_in && d.account.client)
-    banners.append(h("div", { class: "banner bad" }, "Google sign-in: " + d.account.error));
+    banners.append(h("div", { class: "banner bad adv" }, "Google sign-in: " + d.account.error));
   if (d.upload && d.upload.running && ["daily_limit", "waiting_network", "signed_out", "blocked", "waiting_space", "waiting_drive", "error", "waiting_google", "storage_full"].includes(d.upload.phase))
-    banners.append(h("div", { class: "banner" + (["signed_out", "blocked", "error", "storage_full"].includes(d.upload.phase) ? " bad" : "") }, d.upload.message || d.status,
+    banners.append(h("div", { class: "banner adv" + (["signed_out", "blocked", "error", "storage_full"].includes(d.upload.phase) ? " bad" : "") }, d.upload.message || d.status,
       d.upload.phase === "signed_out" ? h("div", {}, h("button", { class: "b small", onclick: () => show("setup") }, "Sign in again")) : null));
   if (d.pmset_pending && !(d.upload && d.upload.running))
     banners.append(h("div", { class: "banner" }, "The Mac's disk-sleep setting is still changed from the last upload. ",
       h("button", { class: "b small", onclick: (e) => guarded(e.target, restorePmset) }, "Put it back")));
   if (!d.tools.exiftool)
-    banners.append(h("div", { class: "banner info" }, "Tip: install exiftool for full RAW/video support — ",
-      h("span", { class: "mono" }, "brew install exiftool"), " (see Help & diagnostics)."));
+    banners.append(h("div", { class: "banner info tip adv" }, "Tip: exiftool (for full RAW/video support) is not installed yet. ",
+      "Quit and start Photo Mover again while online and it installs itself (see Help & diagnostics)."));
   swapKids(bannersEl, banners);
 
   // source line
@@ -246,6 +258,7 @@ function render(d) {
   $("f-tools").className = d.tools.exiftool ? "on" : "warn";
   $("f-tools").textContent = d.tools.exiftool ? "exiftool OK" : "exiftool missing";
 
+  if (MODE === "simple") { try { renderSimple(d); } catch (e) { console.error(e); } }
   if (document.querySelector("#screen-sources.active") && !treeDirty) renderSourcesList();
   if (document.querySelector("#screen-setup.active")) renderSetup(d.account);
   if (job.last && !job.running && job.last.kind === "plan" && job.last.finished_at !== planStamp) { planStamp = job.last.finished_at; if (document.querySelector("#screen-plan.active")) loadPlan(); }
@@ -538,6 +551,7 @@ const STAGE = { preparing: "preparing", fixing_date: "writing date", splitting: 
   uploading: "uploading", finalizing: "finishing", waiting: "waiting" };
 function renderUploadBig(d) {
   const p = d.progress, up = d.upload;
+  if (!p) return;
   $("big").textContent = (p.percent || 0).toFixed(1) + "%";
   let sub = `${hb(p.uploaded_bytes)} of ${hb(p.total_bytes)} uploaded · ${hn(p.uploaded_files)} files done · ${hn(p.remaining_files)} to go`;
   if (up && up.running) {
@@ -643,7 +657,7 @@ $("btn-fixvid-save").onclick = (e) => guarded(e.target, async () => {
   const d = await api("/api/fix/videos", { body: { action: sel.value } });
   const t = d.tools || {};
   let note = sel.value === "skip" ? "Big videos will be skipped." : `${hn(d.videos)} video(s) will be ${sel.value === "split" ? "split" : "shrunk"} during the upload.`;
-  if (sel.value !== "skip" && t.ffmpeg === false) note += " ffmpeg is missing — install it first: brew install ffmpeg";
+  if (sel.value !== "skip" && t.ffmpeg === false) note += " ffmpeg is missing — quit and start Photo Mover again while online; it installs ffmpeg by itself.";
   $("fixvid-note").textContent = note;
 });
 
@@ -781,8 +795,328 @@ async function loadRuns() {
   } catch (e) { tb.append(h("tr", {}, h("td", { colspan: 5 }, e.message))); }
 }
 
+
+// ------------------------------------------------------------------ simple view
+// One friendly screen: what is happening, and the one thing to do next. Everything else lives in the
+// detailed view. Buttons carry an action name (data-act) and read STATE when clicked, so a button that
+// survives a re-render never acts on old data.
+function setMode(mode, screen) {
+  MODE = mode === "detailed" ? "detailed" : "simple";
+  try { localStorage.setItem("pm_mode", MODE); } catch (e) { /* ignore */ }
+  document.body.classList.toggle("simple", MODE === "simple");
+  $("mode-toggle").textContent = MODE === "simple" ? "Detailed view" : "Simple view";
+  if (MODE === "simple") {
+    document.querySelectorAll("section.screen").forEach((s) => s.classList.toggle("active", s.id === "screen-simple"));
+    history.replaceState(null, "", location.pathname + location.search);
+    if (STATE) renderSimple(STATE);
+  } else if (screen) showScreen(screen === "simple" ? "overview" : screen);
+}
+$("mode-toggle").onclick = () => setMode(MODE === "simple" ? "detailed" : "simple", "overview");
+
+const RING_C = 2 * Math.PI * 88;
+function setRing(pct, opts) {
+  const o = opts || {};
+  const ring = $("s-ring");
+  ring.className = "s-ring" + (o.done ? " done" : "") + (o.busy ? " busy" : "");
+  const p = pct === null || pct === undefined ? 0 : Math.max(0, Math.min(1, pct));
+  $("s-ring-fg").style.strokeDashoffset = String(RING_C * (1 - p));
+  $("s-icon").className = "s-icon " + (o.icon || "");
+  $("s-icon").textContent = o.icon ? " " : "";
+  $("s-pct").textContent = o.icon ? "" : (pct === null || pct === undefined ? "" : (p >= 0.9995 ? "100" : Math.floor(p * 1000) / 10) + "%");
+  $("s-pct-sub").textContent = o.sub || "";
+}
+
+function simpleModel(d) {
+  const a = d.account || {}, s = d.summary, job = d.job, up = d.upload, pr = d.progress, v = d.verify;
+  const running = !!(up && up.running);
+  const m = { step: 1, title: "", msg: "", acts: [], hint: "", ring: null, ringOpts: {} };
+  const src = d.sources || [];
+  const scanned = src.length && src.every((x) => x.last_scan_completed_at) && s.total_files > 0 && !s.analysis_pending;
+
+  // Things already running come first: they must never be hidden behind a setup step.
+  if (running) {
+    m.step = 3;
+    const ph = up.phase;
+    const left = pr && up.speed_bps > 0 ? pr.remaining_bytes / up.speed_bps : null;
+    m.ring = pr ? pr.percent / 100 : 0;
+    m.ringOpts = { busy: ph === "uploading" || ph === "preparing" || ph === "retrying", sub: "uploaded" };
+    const paused = ph === "paused" || ph === "pausing";
+    m.title = paused ? "Paused" : ({ preparing: "Getting ready…", stopping: "Stopping safely…",
+      daily_limit: "Taking a break (Google\u2019s daily limit)", waiting_network: "Waiting for the internet",
+      waiting_drive: "Waiting for the drive", waiting_space: "This Mac's disk is full",
+      waiting_google: "Google is busy — waiting", storage_full: "Google storage is full",
+      signed_out: "Please sign in again", blocked: "Needs your attention", error: "Needs your attention" }[ph] || "Moving your photos…");
+    m.msg = pr ? `${hn(pr.uploaded_files)} of ${hn(pr.uploaded_files + pr.remaining_files)} photos and videos are safely in Google Photos.` : "";
+    if (!["uploading", "preparing", "retrying"].includes(ph) && up.message) m.msg = up.message;
+    if (ph === "daily_limit" && up.resume_at) m.msg += " It continues by itself around " + new Date(up.resume_at).toLocaleString() + ".";
+    m.hint = ph === "uploading" && left ? "About " + hdur(left) + " left at the current speed." : "";
+    if (ph === "signed_out") {
+      // Google needs a new sign-in; that is only allowed once the upload has stopped.
+      m.acts.push(["stopsignin", "Sign in again"]);
+      m.hint = "Moving pauses while you sign in, then continues where it stopped.";
+      return m;
+    }
+    if (paused) m.acts.push(["resume", "Resume"]); else if (ph !== "stopping") m.acts.push(["pause", "Pause", true]);
+    if (ph !== "stopping") m.acts.push(["upstop", "Stop", true]);
+    return m;
+  }
+  if (job.running) {
+    const p = job.progress;
+    let pct = null;
+    if (p.bytes_total) pct = p.bytes_done / p.bytes_total; else if (p.total) pct = p.done / p.total;
+    m.step = job.kind === "verify" ? 3 : 2;
+    m.ring = pct; m.ringOpts = { busy: true, icon: pct === null ? "search" : "", sub: pct === null ? "" : "done" };
+    m.title = { verify: "Double-checking with Google Photos…", plan: "Getting ready…", selftest: "Running a self-test…" }[job.kind] || "Looking through your photos…";
+    m.msg = pct === null ? hn(p.done) + " files looked at so far." : (job.kind === "verify" ? "Making sure every photo arrived." : "Finding photos and videos, and skipping duplicates. Nothing on your drive is changed.");
+    if (job.kind === "scan" && !job.cancelling) m.acts.push(["stopjob", "Stop", true]);
+    if (job.cancelling) m.hint = "Stopping…";
+    return m;
+  }
+
+  // Step 1: Google account
+  if (!a.client) {
+    m.title = "Connect Google Photos"; m.ringOpts = { icon: "google" };
+    m.msg = "Photo Mover needs its Google key file (a .json file you were given) once. Choose it to begin.";
+    m.acts.push(["client", "Choose key file…"]);
+    return m;
+  }
+  if (!a.signed_in) {
+    m.title = "Sign in to Google"; m.ringOpts = { icon: "google" };
+    m.msg = "Sign in with the Google account whose Google Photos should receive your pictures.";
+    if (a.error) m.hint = "Last try: " + a.error;
+    m.acts.push(["signin", "Sign in with Google"]);
+    return m;
+  }
+  if (a.missing_scopes && a.missing_scopes.length) {
+    m.title = "Google needs one more permission"; m.ringOpts = { icon: "google" };
+    m.msg = "Sign in again and tick every box Google shows, so Photo Mover may add photos to Google Photos.";
+    m.acts.push(["signin", "Sign in with Google"]);
+    return m;
+  }
+  if (!a.confirmed) {
+    m.title = "Is this the right account?"; m.ringOpts = { icon: "google" };
+    m.msg = h("span", {}, "Your photos will go to ", h("b", {}, a.email || ""), ".");
+    if (!a.domain_ok) m.hint = `Careful: this is not a @${a.expected_domain} account.`;
+    m.acts.push(["confirm", "Yes, use this account"], ["signout", "Use a different account", true]);
+    return m;
+  }
+  // Step 2: photos
+  m.step = 2;
+  if (!src.length) {
+    m.title = "Choose your photos"; m.ringOpts = { icon: "drive" };
+    m.msg = "Plug in the external drive, then pick the folder that holds your photos — or the whole drive.";
+    m.acts.push(["pick", "Choose folder…"]);
+    return m;
+  }
+  // The drive only matters while there is still something to read from it.
+  const needDrive = !scanned || !(pr && pr.done);
+  const off = needDrive && src.find((x) => !x.connected), noperm = needDrive && src.find((x) => x.connected && !x.readable);
+  if (off) {
+    m.title = "Plug in your drive"; m.ringOpts = { icon: "drive" };
+    m.msg = h("span", {}, "Connect the drive ", h("b", {}, off.volume_name_at_add || ""), ". Photo Mover notices it by itself.");
+    return m;
+  }
+  if (noperm) {
+    m.title = "Allow access to the drive"; m.ringOpts = { icon: "alert" };
+    m.msg = "The Mac is not letting Photo Mover read the drive yet.";
+    m.hint = "System Settings → Privacy & Security → Files and Folders → Terminal → turn on Removable Volumes. Then quit Terminal (⌘Q) and start Photo Mover again.";
+    return m;
+  }
+  if (!scanned) {
+    const lastScan = job.last && job.last.kind === "scan" && !job.last.ok ? job.last : null;
+    const stopped = lastScan && /stopped|cancel/i.test(lastScan.message || "");
+    const failed = lastScan && !stopped;
+    const empty = s.total_files === 0 && src.every((x) => x.last_scan_completed_at);
+    if (failed) {
+      m.title = "Looking through the photos didn't finish"; m.ringOpts = { icon: "alert" };
+      m.msg = "Make sure the drive is plugged in, then try again. It continues where it stopped.";
+      m.hint = "Details: " + (lastScan.message || "");
+      m.acts.push(["scan", "Try again"]);
+    } else if (empty) {
+      m.title = "No photos found here"; m.ringOpts = { icon: "search" };
+      m.msg = "That folder has no photos or videos. Choose another folder.";
+      m.acts.push(["pick", "Choose another folder…"], ["scan", "Look again", true]);
+    } else {
+      m.title = "Look through your photos"; m.ringOpts = { icon: "search" };
+      m.msg = stopped ? "Looking was stopped earlier. Continue — it picks up where it stopped."
+        : "Photo Mover makes a list of every photo and video and spots duplicates. Nothing on the drive is changed.";
+      m.acts.push(["scan", stopped ? "Continue looking" : "Start looking"]);
+    }
+    return m;
+  }
+  // Step 3: upload
+  m.step = 3;
+  const total = pr ? pr.uploaded_files + pr.remaining_files : s.ready.count;
+  if (v && v.failed) {
+    m.title = "A few files didn't make it"; m.ring = pr ? pr.percent / 100 : 0; m.ringOpts = { sub: "uploaded" };
+    m.msg = `${hn(v.failed)} file(s) could not be moved yet.`;
+    if (retriedOnce) { m.acts.push(["failedlist", "See which"], ["retry", "Try again", true]); m.hint = "If they keep failing, the list says why."; }
+    else m.acts.push(["retry", "Try them again"], ["failedlist", "See which", true]);
+    return m;
+  }
+  if (pr && pr.total_bytes === 0) {
+    m.title = "Nothing new to move"; m.ringOpts = { icon: "search" };
+    m.msg = "Everything found here is a duplicate or can't go to Google Photos.";
+    m.acts.push(["pick", "Choose another folder…"], ["wontlist", "See which", true]);
+    return m;
+  }
+  if (pr && pr.done) {
+    if (v && v.state === "red" && !v.failed && !v.pending) {
+      m.title = "Some folders couldn't be opened"; m.ringOpts = { icon: "alert" };
+      m.msg = "Their photos were not looked at. Allow access to the drive (see the hint), then look again.";
+      m.hint = v.message;
+      m.acts.push(["scan", "Look again"]);
+      return m;
+    }
+    if (v && v.state === "unverified" && v.processing && v.verified) {
+      m.title = "Almost there"; m.ring = 1; m.ringOpts = { done: true, icon: "cloud" };
+      m.msg = `Google is still processing ${hn(v.processing)} video(s). Check again in a little while.`;
+      m.acts.push(["verify", "Check again"]);
+      return m;
+    }
+    if (v && v.state === "green") {
+      m.title = "All done!"; m.ring = 1; m.ringOpts = { done: true, icon: "check" };
+      m.msg = `All ${hn(pr.uploaded_files)} photos and videos are safely in Google Photos, checked one by one.`;
+      m.acts.push(["pick", "Add more photos…", true], ["report", "Save a report", true]);
+      return m;
+    }
+    m.title = "Upload finished!"; m.ring = 1; m.ringOpts = { done: true, icon: "cloud" };
+    m.msg = "One last step: let Photo Mover check with Google Photos that every file arrived.";
+    m.acts.push(["verify", "Check everything"]);
+    return m;
+  }
+  const again = pr && pr.uploaded_files > 0;
+  m.title = again ? "Ready to continue" : "Ready to move your photos";
+  m.ring = pr ? pr.percent / 100 : 0; m.ringOpts = again ? { sub: "uploaded" } : { icon: "upload" };
+  m.msg = h("span", {}, again ? "Still to go: " : "", h("b", {}, `${hn(pr ? pr.remaining_files : total)} photos and videos`),
+    ` (${hb(pr ? pr.remaining_bytes : s.ready.bytes)})`, again ? "." : " will go to Google Photos, in albums named after your folders.");
+  m.hint = again ? "It picks up exactly where it stopped." : "Large libraries take a few days. You can pause at any time.";
+  m.acts.push(["upload", again ? "Continue" : "Start moving photos"]);
+  return m;
+}
+
+function renderSimple(d) {
+  if (!d) return;
+  const m = simpleModel(d);
+  setRing(m.ring, m.ringOpts);
+  $("s-title").textContent = m.title;
+  const msgEl = $("s-msg"), msgNew = fresh(msgEl); msgNew.append(m.msg || ""); swapKids(msgEl, msgNew);
+  $("s-hint").textContent = m.hint || "";
+  const actEl = $("s-action"), actNew = fresh(actEl);
+  for (const [act, label, second] of m.acts) actNew.append(h("button", { class: "s-btn" + (second ? " second" : ""), "data-act": act, disabled: inFlight.has(act) }, label));
+  swapKids(actEl, actNew);
+
+  // steps
+  const a = d.account || {}, src = d.sources || [];
+  const stepsEl = $("s-steps"), st = fresh(stepsEl);
+  const stepCard = (n, title, detail, state) => h("div", { class: "s-step " + state },
+    h("div", { class: "dot" }, state === "done" ? "✓" : state === "warn" ? "!" : String(n)),
+    h("div", {}, h("div", { class: "t" }, title), h("div", { class: "d" }, detail)));
+  const s1done = a.signed_in && a.confirmed;
+  st.append(stepCard(1, "Google account", s1done ? a.email : (a.signed_in ? "Confirm the account" : "Not connected yet"),
+    s1done ? (a.domain_ok ? "done" : "warn") : (m.step === 1 ? "now" : "")));
+  const s2done = m.step === 3;
+  st.append(stepCard(2, "Your photos", src.length ? src.map((x) => ((x.volume_name_at_add || "") + "/" + (x.root_relpath || "")).replace(/\/+/g, "/").replace(/\/$/, "")).join(", ") : "No folder chosen yet",
+    s2done ? "done" : (m.step === 2 ? "now" : "")));
+  const allDone = d.verify && d.verify.state === "green" && d.progress && d.progress.done;
+  st.append(stepCard(3, "Move to Google Photos", allDone ? "Done and checked" : (d.progress && d.progress.uploaded_files ? hn(d.progress.uploaded_files) + " moved so far" : "Waiting"),
+    allDone ? "done" : (m.step === 3 ? "now" : "")));
+  swapKids(stepsEl, st);
+
+  // stats
+  const s = d.summary, pr = d.progress;
+  const scannedAny = s.total_files > 0;
+  $("s-stats").classList.toggle("hidden", !scannedAny);
+  $("s-n-total").textContent = pr ? hn(pr.uploaded_files + pr.remaining_files) : hn(s.ready.count);
+  $("s-n-done").textContent = hn(s.uploaded.count);
+  $("s-n-dupes").textContent = hn(s.duplicates.count);
+  const wontEl = $("s-wont"), wontNew = fresh(wontEl);
+  if (scannedAny && s.wont_upload.count) wontNew.append(`${hn(s.wont_upload.count)} other file(s) can't go to Google Photos (for example, they aren't photos). `,
+    h("button", { class: "linklike", "data-act": "wontlist" }, "See which"));
+  swapKids(wontEl, wontNew);
+}
+
+let retriedOnce = false;
+const inFlight = new Set();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Open the sign-in tab straight away (still inside the click, so Safari allows it), then send it to
+// Google once Photo Mover has the address. `before` runs in between (e.g. stopping the upload).
+async function openSignin(before) {
+  let w = null;
+  try { w = window.open("", "_blank"); } catch (e) { w = null; }
+  if (w) { try { w.document.write("<p style='font:16px -apple-system,sans-serif;padding:24px'>Connecting to Google…</p>"); } catch (e) { /* ignore */ } }
+  try {
+    if (before) await before();
+    const r = await api("/api/auth/start", { body: {} });
+    if (w && !w.closed) { w.location.href = r.url; toast("Finish signing in in the new tab, then come back here.", 9000); return; }
+    toast(h("span", {}, "Your browser blocked the sign-in window. ", h("a", { href: r.url, target: "_blank" }, "Click here to sign in with Google.")), 60000);
+  } catch (e) { if (w && !w.closed) w.close(); throw e; }
+}
+const SIMPLE_ACTS = {
+  client: async () => { $("s-client-file").value = ""; $("s-client-file").click(); },
+  signin: () => openSignin(null),
+  stopsignin: () => openSignin(async () => {
+    toast("Pausing the upload so you can sign in…", 8000);
+    await api("/api/upload/stop", { body: {} });
+    for (let i = 0; i < 180 && STATE && STATE.upload && STATE.upload.running; i++) await sleep(1000);
+  }),
+  confirm: async () => {
+    const email = STATE && STATE.account && STATE.account.email;
+    if (!email) return;
+    await api("/api/auth/confirm", { body: { email } });
+    toast("Thanks! Next: choose your photos.");
+  },
+  signout: async () => {
+    if (!confirm("Sign out and use a different Google account?")) return;
+    await api("/api/auth/signout", { body: {} });
+  },
+  pick: async () => {
+    toast("A window to choose the folder is opening — it may appear behind this browser.", 8000);
+    const d = await api("/api/sources/pick", { body: {} });
+    if (d.error) toast(d.error, 9000);
+    for (const r of d.results || []) toast(r.message, 8000);
+    // A newly added folder is listed straight away; look through it without another click.
+    if ((d.results || []).some((r) => r.ok) && STATE && !STATE.job.running && !(STATE.upload && STATE.upload.running)) {
+      await api("/api/scan", { body: {} }).catch((e) => toast(e.message, 8000));
+    }
+  },
+  scan: async () => { await api("/api/scan", { body: {} }); },
+  stopjob: async () => { await api("/api/cancel", { body: {} }); toast("Stopping safely… progress is saved."); },
+  upload: startUpload,
+  pause: async () => { await api("/api/upload/pause", { body: {} }); },
+  resume: async () => { await api("/api/upload/resume", { body: {} }); },
+  upstop: async () => {
+    if (!confirm("Stop moving photos? Everything moved so far is kept, and Continue picks up where it stopped.")) return;
+    await api("/api/upload/stop", { body: {} });
+  },
+  verify: async () => { await api("/api/verify", { body: {} }); },
+  retry: async () => { retriedOnce = true; await api("/api/retry", { body: {} }); await startUpload(); },
+  failedlist: async () => { $("cat").value = "status:failed"; show("report"); },
+  wontlist: async () => { $("cat").value = "wont_all"; show("report"); },
+  report: async () => {
+    const d = await api("/api/report", { body: {} });
+    const el = $("s-extra"); clear(el);
+    el.append("Report saved. ", h("a", { href: "/api/download/report/" + encodeURIComponent(d.html_name), target: "_blank" }, "Open the report"),
+      "  ·  ", h("a", { href: "/api/download/report/" + encodeURIComponent(d.csv_name) }, "Download it as a spreadsheet (CSV)"));
+  },
+};
+$("screen-simple").addEventListener("click", (e) => {
+  const el = e.target.closest("[data-act]");
+  const act = el && el.dataset.act;
+  if (!act || !SIMPLE_ACTS[act] || inFlight.has(act)) return;  // one click at a time per action
+  inFlight.add(act);
+  if (STATE) renderSimple(STATE);
+  guarded(null, SIMPLE_ACTS[act]).finally(() => { inFlight.delete(act); if (STATE) renderSimple(STATE); });
+});
+$("s-client-file").onchange = (e) => guarded(null, async () => {
+  const f = e.target.files[0]; if (!f) return;
+  await api("/api/auth/client", { body: { json: await f.text() } });
+  toast("Key file saved. Now sign in.");
+  lastSetupKey = null;
+});
+
 // ------------------------------------------------------------------ start
 window.addEventListener("error", (e) => toast("UI error: " + e.message, 8000));
+setMode(MODE, location.hash.length > 1 ? location.hash.slice(1) : "overview");
 connect();
 api("/api/state").then(render).catch((e) => toast(e.message, 8000));
-if (location.hash.length > 1) show(location.hash.slice(1));

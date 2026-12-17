@@ -6,12 +6,12 @@
 <title>Photo Mover</title>
 <link rel="stylesheet" href="/static/styles.css">
 </head>
-<body>
+<body class="simple">
 <header>
-  <h1>Photo Mover</h1>
+  <h1><span class="logo" aria-hidden="true"></span>Photo Mover</h1>
   <span id="pill" class="pill">Starting…</span>
   <nav id="nav">
-    <button data-screen="overview" class="active">Overview</button>
+    <button data-screen="overview">Overview</button>
     <button data-screen="setup">Google account</button>
     <button data-screen="sources">Sources</button>
     <button data-screen="plan">Plan &amp; checklist</button>
@@ -22,14 +22,54 @@
   </nav>
   <span class="spacer"></span>
   <span id="account" class="account">Google: not signed in</span>
+  <button class="b" id="mode-toggle" title="Switch between the simple and the detailed view">Detailed view</button>
   <button class="b" id="quit" title="Stop Photo Mover (progress is saved)">Quit</button>
 </header>
 
 <main>
+  <div id="conn-alert" class="banner bad hidden"></div>
   <div id="banners"></div>
 
+  <!-- ============================================================ SIMPLE (default view) -->
+  <section class="screen active" id="screen-simple">
+    <div class="s-hero" id="s-hero">
+      <div class="s-ring" id="s-ring">
+        <svg viewBox="0 0 200 200" aria-hidden="true">
+          <defs><linearGradient id="s-grad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#4f8cff"/><stop offset="1" stop-color="#9b5cf6"/></linearGradient></defs>
+          <circle class="s-ring-bg" cx="100" cy="100" r="88"/>
+          <circle class="s-ring-fg" id="s-ring-fg" cx="100" cy="100" r="88"/>
+        </svg>
+        <div class="s-ring-in">
+          <div class="s-icon" id="s-icon"></div>
+          <div class="s-pct" id="s-pct"></div>
+          <div class="s-pct-sub" id="s-pct-sub"></div>
+        </div>
+      </div>
+      <div class="s-text">
+        <h2 id="s-title">Starting…</h2>
+        <p id="s-msg"></p>
+        <div class="s-actions" id="s-action"></div>
+        <p class="s-hint" id="s-hint"></p>
+        <p class="s-hint" id="s-extra"></p>
+        <input type="file" id="s-client-file" class="hidden" accept=".json,application/json">
+      </div>
+    </div>
+
+    <div class="s-steps" id="s-steps"></div>
+
+    <div class="s-stats" id="s-stats">
+      <div class="s-stat"><div class="s-stat-ic ic-photos"></div><div><div class="n" id="s-n-total">—</div><div class="l">photos &amp; videos in all</div></div></div>
+      <div class="s-stat"><div class="s-stat-ic ic-cloud"></div><div><div class="n" id="s-n-done">—</div><div class="l">safely in Google Photos</div></div></div>
+      <div class="s-stat"><div class="s-stat-ic ic-copy"></div><div><div class="n" id="s-n-dupes">—</div><div class="l">duplicates skipped</div></div></div>
+    </div>
+    <p class="s-note" id="s-wont"></p>
+    <p class="s-note" id="s-foot">Keep this Mac plugged in and the Terminal window open while photos are moving.
+      You can close this browser tab at any time — your progress is always saved.</p>
+  </section>
+
   <!-- ============================================================ OVERVIEW -->
-  <section class="screen active" id="screen-overview">
+  <section class="screen" id="screen-overview">
     <div class="source-line" id="source-line">No folders added yet.</div>
 
     <div id="job-box">

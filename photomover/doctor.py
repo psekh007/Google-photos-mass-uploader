@@ -10,7 +10,6 @@ import datetime as dt
 import importlib
 import json
 import logging
-import os
 import platform
 import shutil
 import socket
@@ -113,12 +112,12 @@ def check_exiftool() -> Check:
     if not exe:
         return Check("exiftool", WARN, "Not installed. Photo dates still work for JPEG/HEIC/PNG and MOV/MP4, "
                      "but RAW files and some videos will lack dimensions/dates.",
-                     "Install Homebrew (https://brew.sh) then run in Terminal: brew install exiftool")
+                     "Quit Photo Mover and start it again with 'Photo Mover.command' while the Mac is online: it installs this automatically (details in ~/PhotoMover/logs/launcher.log).")
     et = media.ExifTool(exe)
     ver = et.version()
     if not ver:
         return Check("exiftool", FAIL, f"Found at {exe} but it would not run.",
-                     "Reinstall it: brew reinstall exiftool")
+                     "Delete the folder ~/PhotoMover/tools and start Photo Mover again to reinstall it.")
     # Real round trip on a generated JPEG in our own folder (never the drive).
     from .fixtures import make_jpeg
 
@@ -129,7 +128,7 @@ def check_exiftool() -> Check:
         m = media.meta_from_exiftool_record(rec)
         if (m.width, m.height) != (320, 240) or not m.capture_date:
             return Check("exiftool", FAIL, f"exiftool {ver} returned unexpected data: {rec}",
-                         "Reinstall it: brew reinstall exiftool")
+                         "Delete the folder ~/PhotoMover/tools and start Photo Mover again to reinstall it.")
     finally:
         et.close()
         tmp.unlink(missing_ok=True)
@@ -138,12 +137,11 @@ def check_exiftool() -> Check:
 
 def check_ffmpeg() -> Check:
     ff = media.ffprobe_path()
-    mpeg = shutil.which("ffmpeg") or next(
-        (p for p in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg") if os.access(p, os.X_OK)), None)
+    mpeg = media.find_tool("ffmpeg")
     if not ff or not mpeg:
         return Check("ffmpeg / ffprobe", WARN,
-                     "Not installed. Needed later to split videos over 10 GB (Milestone 4).",
-                     "Install Homebrew (https://brew.sh) then run in Terminal: brew install ffmpeg")
+                     "Not installed. Needed only to split videos over 10 GB.",
+                     "Quit Photo Mover and start it again with 'Photo Mover.command' while the Mac is online: it installs this automatically (details in ~/PhotoMover/logs/launcher.log).")
     return Check("ffmpeg / ffprobe", OK, f"{mpeg}, {ff}")
 
 

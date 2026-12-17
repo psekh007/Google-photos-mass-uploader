@@ -46,7 +46,16 @@ your photo drive can't be written to by accident.
 5. Your browser opens Photo Mover. **Keep the Terminal window open** while it works.
 6. If macOS asks *"Terminal would like to access files on a removable volume"*, click **Allow**.
 
-### Then
+### Simple view (what most people use)
+Photo Mover opens in a **simple view**: one card that always shows the one next step, with a big
+button for it: *Choose key file → Sign in with Google → Yes, use this account → Choose folder… →
+Start moving photos → Check everything → All done!* A ring shows how far along it is. Nothing else
+needs to be understood or changed.
+
+**Detailed view** (button at the top right) shows everything below: reports of every file, albums,
+settings, the timeline and diagnostics. The app remembers which view was used last.
+
+### Then (detailed view)
 1. **Google account** (once): follow [SETUP.md](SETUP.md) to make the Google client file (about 10 minutes),
    add it, click *Sign in with Google*, then tick the box and *Confirm* the account. macOS may ask whether
    Python can use the Keychain: click **Always Allow**. *Test connection* checks everything.
@@ -78,16 +87,17 @@ Before the 2 TB upload, try it with one small folder:
    from a file/folder name, and that the video plays.
 3. Then add the real folders (remove the test folder or keep it: already uploaded files are never sent again).
 
-### Recommended tools
-Photo Mover works without these, but they give full RAW/video support, write dates into copies, and are
-needed to split videos over 10 GB:
+### Helper tools (installed automatically)
+Nothing has to be installed by hand. The first time `Photo Mover.command` starts (with internet), it
+downloads and checks everything it needs into `~/PhotoMover` (no password asked):
 
-* **exiftool** (recommended for everyone): download the macOS package from <https://exiftool.org>
-  (the `.pkg` file) and double-click it to install. No Terminal needed.
-* **ffmpeg** (only needed if you have videos over 10 GB): the easiest way is Homebrew. Install it from
-  <https://brew.sh> (copy the one-line command into Terminal; it needs your Mac password and can take
-  20-30 minutes the first time), then run `brew install ffmpeg`. Homebrew can also install exiftool:
-  `brew install exiftool ffmpeg`.
+* Python and its packages,
+* **exiftool** 13.69 (full RAW/video support, writes dates into copies),
+* **ffmpeg** 9.1 (only used to split videos over 10 GB).
+
+Each download is checked against a fixed fingerprint (SHA-256) before use. If a download fails (no
+internet), Photo Mover still opens and simply tries again the next time it starts. If you already have
+exiftool or ffmpeg from Homebrew, those are used instead.
 
 ---
 
