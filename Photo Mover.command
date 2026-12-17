@@ -60,12 +60,11 @@ if [ "$(uname)" != "Darwin" ]; then
     echo "Note: this launcher is meant for macOS (continuing anyway)."
 fi
 # Test mode on a Windows PC (WSL): drives are under /mnt (D: is /mnt/d), there is no Keychain (the
-# Google sign-in is then kept in memory only), and links open in the Windows browser.
+# Google sign-in is then kept in memory only). Links open in the Windows browser (see mac.open_url).
 if [ "$(uname)" = "Linux" ] && grep -qi microsoft /proc/version 2>/dev/null; then
     echo "Windows test mode: drives are under /mnt (for example D: is /mnt/d)."
     export PHOTOMOVER_VOLUMES_ROOT="${PHOTOMOVER_VOLUMES_ROOT:-/mnt}"
     export PHOTOMOVER_MEMORY_KEYRING=1
-    command -v explorer.exe >/dev/null 2>&1 && export BROWSER="${BROWSER:-explorer.exe}"
 fi
 
 case "$APP_DIR" in

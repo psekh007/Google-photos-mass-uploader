@@ -27,7 +27,6 @@ import socket
 import sys
 import threading
 import time
-import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -515,16 +514,10 @@ def _url_file() -> Path:
 
 
 def _open_browser(url: str) -> None:
-    try:
-        if not webbrowser.open(url):
-            raise RuntimeError("webbrowser.open returned False")
-    except Exception as e:
-        log.warning("Could not open browser automatically: %s", e)
-        if sys.platform == "darwin":
-            with contextlib.suppress(Exception):
-                import subprocess
+    from . import mac
 
-                subprocess.run(["open", url], check=False, timeout=10)
+    if not mac.open_url(url):
+        log.warning("Could not open the browser automatically; use the link printed in this window.")
 
 
 def cmd_ui(args: argparse.Namespace) -> int:

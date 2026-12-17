@@ -35,6 +35,46 @@ def _default_run(args: list[str], timeout: float = 30) -> subprocess.CompletedPr
 run_cmd: CmdRunner = _default_run
 
 
+def is_wsl() -> bool:
+    """Linux inside Windows (only used for testing on a Windows PC)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        return "microsoft" in Path("/proc/version").read_text(errors="replace").lower()
+    except OSError:
+        return False
+
+
+def open_url(url: str) -> bool:
+    """Open a link in the person's browser. True if a browser was started."""
+    import webbrowser
+
+    if is_wsl():
+        # The Windows browser; Linux openers (xdg-open/gio) have no browser inside WSL. Run from a
+        # Windows folder so cmd.exe does not complain about a Linux working directory.
+        cwd = "/mnt/c" if os.path.isdir("/mnt/c") else None
+        for args in (["cmd.exe", "/c", "start", "", url], ["wslview", url]):
+            try:
+                r = subprocess.run(args, capture_output=True, timeout=20, check=False, cwd=cwd)
+                if r.returncode == 0:
+                    return True
+                log.warning("%s could not open the browser (exit %s)", args[0], r.returncode)
+            except (OSError, subprocess.SubprocessError) as e:
+                log.warning("%s could not open the browser: %s", args[0], e)
+        return False
+    try:
+        if webbrowser.open(url):
+            return True
+    except Exception as e:
+        log.warning("Could not open the browser automatically: %s", e)
+    if sys.platform == "darwin":
+        try:
+            return subprocess.run(["open", url], capture_output=True, timeout=10, check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
+
+
 def volumes_root() -> Path:
     return Path(os.environ.get("PHOTOMOVER_VOLUMES_ROOT", "/Volumes"))
 

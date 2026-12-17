@@ -80,3 +80,16 @@ def test_memory_keyring_only_when_asked(monkeypatch):
     assert store.get("cid") is None
     monkeypatch.setattr(auth.sys, "platform", "darwin")   # never on a Mac
     assert not auth.memory_keyring_enabled()
+
+
+def test_open_url_uses_windows_browser_in_wsl(monkeypatch):
+    from photomover import mac
+    calls = []
+
+    class R:
+        returncode = 0
+
+    monkeypatch.setattr(mac, "is_wsl", lambda: True)
+    monkeypatch.setattr(mac.subprocess, "run", lambda args, **kw: calls.append(args) or R())
+    assert mac.open_url("http://127.0.0.1:1/?t=abc_-1")
+    assert calls[0][:4] == ["cmd.exe", "/c", "start", ""] and calls[0][4].endswith("?t=abc_-1")

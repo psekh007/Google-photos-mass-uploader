@@ -20,7 +20,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -482,7 +481,9 @@ def cli_sign_in(auth: AuthManager, open_browser: bool = True, timeout: float = 6
               flush=True)
         if open_browser:
             with contextlib.suppress(Exception):
-                webbrowser.open(url)
+                from . import mac
+
+                mac.open_url(url)
         if not done.wait(timeout):
             raise AuthError("denied", "Timed out waiting for Google sign-in.")
     finally:
