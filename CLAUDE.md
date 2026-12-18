@@ -371,6 +371,19 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-18 late (finishing session). Mac test kit + remote Mac.**
+  - `photomover/mactest.py` + `macapp/Run Mac Test.command` + `macapp/MAC-TEST-README.txt`.
+    `build_app.py` now also builds `dist/Photo-Mover-Mac-test-kit.zip`. CI runs the kit on
+    every push (step "Mac test kit").
+  - The first CI run passed everything except the pretend drive (`hdiutil create` → "Operation
+    not permitted" on GitHub's VM). Fixed in 577afa8: fallback formats and locations, and a
+    warn (not fail) if disk images are impossible.
+  - The owner will now test on their partner's Mac over Chrome Remote Desktop (unattended
+    access). Checklist: `MAC-REMOTE-TEST.md`. Its download links point to a GitHub release
+    tagged `mac-test` that is **not created yet**: create it from CI's artifacts (or
+    `build_app.py`) once the kit passes, or tell the owner to take the zips from the Actions
+    run's artifacts.
+
 - **2026-12-18 evening (finishing session).** The owner wants to finish and has no real Mac.
   - Fix: items already with Google (`uploaded_bytes`, or split files whose pieces are all
     uploaded) no longer make the upload wait for an unplugged drive.
