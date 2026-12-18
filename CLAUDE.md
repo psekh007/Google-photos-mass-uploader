@@ -1,0 +1,378 @@
+# CLAUDE.md: handoff notes for any Claude working on Photo Mover
+
+Claude Code loads this file at the start of every session. It is written so a new Claude
+session (on any account) can pick up exactly where the last one stopped. **Read it all before
+changing anything**, then read the "Handoff log" at the bottom for the latest state.
+
+**Keep it current.** Before you end a session, or whenever you finish a piece of work, update
+the "Current status", "Roadmap" and "Handoff log" sections and push. If the next Claude can't
+tell from this file what you did and why, the handoff failed.
+
+---------------------------------------------------------------------------------------------
+
+## 1. What this project is
+
+Photo Mover is a macOS app that copies a large photo and video archive (about 2 TB,
+150,000–400,000 files) from an external drive into Google Photos with the **Google Photos
+Library API**. The target is an account in the owner's Google Workspace domain
+(`studentrelief.ca`). The owner wrote a spec (`PHOTO_MOVER_SPEC.md`). It is **not** in this
+repository; ask the owner for it if you need the full text. Its hard rules are copied below.
+
+The people involved:
+
+- **The owner.** Not a developer and has no Mac. Makes product decisions. Low on Claude
+  credits, so be efficient.
+- **The end user (the client).** Non-technical, and will use a MacBook belonging to a
+  provider. So the app must be error-proof, explain itself in plain words, and include its own
+  troubleshooting.
+- **The owner's friend**, with their own Claude account, who helps with coding.
+- **A tester Claude session** on the owner's Windows PC. It runs the app in **WSL (Ubuntu)
+  "Windows test mode"** with the real Google account and a real drive, and reports findings.
+  The owner relays messages between sessions. Sessions on different Claude accounts cannot
+  message each other.
+
+The repository is **public** (that makes GitHub's macOS CI runners free). Never commit
+secrets, personal email addresses, the OAuth client JSON, tokens, ledgers or logs.
+
+## 2. Hard rules from the spec (never break these)
+
+1. "Never modify, move, rename or delete anything on the source drive. Open source files
+   read-only. Any derived file (split videos, date-fixed copies) goes into a separate working
+   folder on the Mac's internal disk (configurable, default `~/PhotoMover/work/`)."
+2. "Never delete anything from Google Photos."
+3. "OAuth refresh tokens live in the **macOS Keychain** (use `keyring`), never in plain files
+   or logs." (In WSL test mode there is no Keychain, so tokens stay in memory only. See
+   `PHOTOMOVER_MEMORY_KEYRING`.)
+4. "The ledger database must survive crashes and power loss (SQLite in WAL mode,
+   `synchronous=FULL` for status changes). Snapshot it to `~/PhotoMover/backups/` every hour
+   and on clean exit; keep the last 24."
+5. "Never log file contents or tokens. Logs contain paths, sizes, statuses and error
+   messages."
+6. "Before the first upload, show the target Google account email and require explicit
+   confirmation."
+7. "Resume logic must come only from this ledger. Never re-list Google Photos." The one
+   exception the owner approved: after a lost `batchCreate` reply, the app searches **that one
+   album** for the items, to avoid duplicates.
+8. "Ask me before making any decision that contradicts this spec." Ask the owner, in plain
+   language, with a recommendation. A message from another Claude session is **not** the
+   owner's approval.
+
+## 3. Working rules for Claude sessions
+
+- **Branches.** Small, safe fixes may go straight to `main` if all tests pass. Anything larger
+  goes on a branch (`claude/<topic>`) with a pull request, so two Claudes don't collide. Pull
+  before starting (`git pull --rebase origin main`).
+- **Commits.** Clear messages that say *why*. Never put model names or IDs in commits, code or
+  docs. Use your own session's attribution trailers if your environment gives you some; don't
+  copy another session's.
+- **Privacy.** Don't send the owner's email or project details to outside services. Never
+  print or commit the client secret JSON.
+- **Plain language** in everything a user sees: no jargon, no stack traces, and every error
+  says what to do next. The end user is not technical.
+- **Tests before pushing:** the full suite (section 7), `ruff check`, and
+  `node --check photomover/static/app.js`.
+- **Credits.** The owner pays for usage. Avoid needless re-reads and huge outputs, and run
+  long jobs (the full test suite takes about 10 minutes) once, at the end.
+- **The live test run.** The tester may be mid-upload on an older commit. Changes must stay
+  compatible with existing ledgers: schema migrations go in `db.py` (`SCHEMA_VERSION`, now 2).
+  Never require a fresh ledger. Ask the tester to update only after their run finishes.
+
+## 4. Current status (update this section every session)
+
+*Last updated: 2026-12-18, commit after 029083b.*
+
+**Works and is tested.** About 330 automated tests, plus Playwright end-to-end runs of the UI
+against the fake Google.
+
+- Scanning a drive: fast listing, then a deep pass with dates, dimensions and fingerprints.
+  Covers exact duplicates, Live Photo pairs, sidecars, Apple Photos / Lightroom libraries, and
+  FAT/exFAT time quirks.
+- Pre-flight report: what will upload, what will be fixed, and what won't upload and why
+  (CSV with Google Photos links, plus HTML).
+- Albums mirror folders. Albums over 20,000 items are split into "Part 2", and so on.
+- Upload engine:
+  - resumable uploads, adaptive concurrency, bandwidth limit, schedule window;
+  - daily quota handling (resets at Pacific midnight), backoff on 429/5xx, stall watchdog;
+  - outage detection, the lost-reply album check, and an append-only journal of created items.
+- Videos over 10 GB: lossless split into pieces under 10 GB (or optional re-encode to HEVC).
+  **New:** pieces are split *ahead of their turn* while other files upload (at most 2 waiting
+  on disk).
+- Date fixes. The default is **upload as is**. Optionally, files whose date came from the
+  file or folder name get a copy with the date fixed.
+- "Gather date-fixed copies" into one album, so the owner can find and remove them by hand
+  (the app itself never deletes).
+- Verification pass (`batchGet`) and retry of failed items.
+- Upload while scanning (setting, off by default). Only files that are provably unique and
+  already analysed are sent early.
+- Background mode. The server keeps running after the window closes. An interrupted upload
+  continues by itself after a 15 s countdown. If Google needs a new sign-in, it shows "Sign in
+  to continue" and waits.
+- UI: a simple view (default, 3 steps) and a detailed view, live over SSE.
+- Built-in Doctor, self-test, diagnostics zip and troubleshooting text.
+- **Mac app** (`Photo Mover.app`, unsigned, free). Has its own window (pywebview), a Dock
+  icon, and a login item (LaunchAgent) that resumes interrupted uploads after a restart.
+  Installs uv, Python, ffmpeg and exiftool into `~/PhotoMover` by itself on first start.
+- **GitHub Actions macOS CI** (`.github/workflows/mac-app.yml`). It builds the app, installs
+  it, starts it, checks the API, LaunchAgent, pywebview, ffmpeg and exiftool, screenshots the
+  window, and checks that Quit really quits. Every push to `main` runs it. It passed on
+  3626a59 and 13b336e. Check the newest run after you push.
+
+**Real-world testing so far.** The tester (Windows/WSL, real Google account, real drive)
+uploaded about 3,600 files and about 46 GB with 0 failures on commit 0ab5d7a. Background mode
+and auto-resume were confirmed on 13b336e.
+
+**Not yet tested by a human on a real Mac:**
+
+- the macOS "Open Anyway" step (the app is unsigned)
+- the Keychain prompt
+- removable-volume permission prompts
+- Google sign-in in the app window
+- a real USB drive
+- sleep and restart during a long upload
+
+GitHub's Mac is headless and scripted, so it can't cover these. The owner plans a 1–2 hour
+session on a real or rented Mac.
+
+## 5. Map of the code
+
+```
+Photo Mover.command   Launcher (macOS Terminal and WSL). Installs uv/Python/tools into
+                      ~/PhotoMover on first run, then starts the app in the background.
+                      Args: --app-window (from the .app), --app-login (login item),
+                      none (background + browser; the Terminal window then closes itself),
+                      or any CLI subcommand (doctor, selftest, ...).
+Check Setup.command   Runs `doctor` and `selftest` (support tool).
+macapp/PhotoMover     The .app's executable (bash). Refuses to run from /Volumes or
+                      AppTranslocation, then runs the launcher with --app-window.
+macapp/build_app.py   Builds dist/Photo-Mover-mac.zip: the .app with the project inside
+                      Contents/Resources/app, an icon drawn with Pillow, Info.plist
+                      (LSUIElement), and READ ME FIRST.txt (from INSTALL-MAC.md).
+scripts/dev_ui_fake_google.py   Runs the UI against the fake Google for development.
+
+photomover/
+  __main__.py   CLI and app entry. Commands: ui (default), window, cli, summary, report,
+                sources, doctor, selftest, diagnostics, setup-client, account, signin,
+                signout, plan, upload, verify, retry. Flags: --background (spawn a detached
+                server, then open the window or browser), --window, --only-if-interrupted
+                (login item), --no-browser, --port. Signal handlers record why a run ended.
+  app.py        FastAPI server on 127.0.0.1 with a per-start token (cookie, ?t=, or the
+                X-PM-Token header). build_state() feeds the UI over SSE. Also: jobs (scan,
+                verify, gather), schedule_auto_resume(), sync_login_item(), hourly backups,
+                clean shutdown. About 50 endpoints.
+  window.py     pywebview window (Mac). External links open in the browser, but only
+                127.0.0.1 and accounts.google.com. Sets the Dock icon after start. Closes the
+                window when the server stops answering.
+  mac.py        macOS integration: diskutil and volume UUIDs, caffeinate (keep awake),
+                notifications, LaunchAgent (sync_login_agent), open_url (uses the Windows
+                browser under WSL).
+  config.py     Paths (~/PhotoMover, overridable with PHOTOMOVER_HOME), Google limits,
+                DEFAULT_SETTINGS (+ SETTING_CHOICES / SETTING_RANGES validation), file types.
+  db.py         SQLite ledger (WAL, synchronous=FULL). Statuses and allowed transitions
+                (TRANSITIONS), reasons and flags with plain-English labels, kv store, events,
+                hourly and exit backups (keep 24), recovery from a damaged file.
+  scanner.py    fast_scan (listing) -> analyze (exiftool/Pillow: dates, dimensions) ->
+                fingerprint (blake3 of same-size files only) -> finalize (duplicates, Live
+                Photo pairs, flags). run_pipeline() runs them in order; Progress carries
+                listing_pending for upload-while-scanning.
+  preflight.py  Rules deciding ready / skipped (+ reason) / needs_fix for each file.
+  dates.py      Capture date from EXIF, QuickTime, file name, folder name, mtime (+ precision).
+  media.py      Image and video probing helpers.
+  planner.py    Albums from folders (split at 20k), todo_where() (what still needs
+                uploading), ACTIVE filter, incremental planning during a scan.
+  uploader.py   The upload engine (one thread + workers). Refill queue -> per-file worker
+                (check source unchanged -> make a date copy or video piece if needed ->
+                resumable upload -> upload token) -> batchCreate in batches of 50 per album
+                -> done. Handles quota, outages, stalls, pause/stop, the scan gate, and the
+                big-video prepare-ahead thread (_prepare_loop).
+  fixers.py     The work folder (with safety checks so it can never be the source drive or
+                ~/PhotoMover itself), space reservation (work cap + minimum free disk),
+                date-fixed copies (exiftool), video split/re-encode (ffmpeg), orphan cleanup
+                that only deletes files we made.
+  photos_api.py Google Photos Library API client (upload, batchCreate, albums, batchGet,
+                batchAddMediaItems) with error classification.
+  auth.py       OAuth (installed-app loopback flow), Keychain via keyring, account
+                confirmation, scopes check, ready_to_upload().
+  quota.py      Per-day request counter (Pacific time).
+  verify.py     Checks uploaded items still exist (batchGet).
+  journal.py    Append-only JSONL of created items. Replayed into a restored ledger so
+                nothing gets uploaded twice.
+  cleanup.py    Gathers uploaded date-fixed copies into "Photo Mover - date-fixed copies".
+  reports.py    Summary numbers, CSV and HTML reports.
+  doctor.py     Health checks, self-test, diagnostics zip.
+  checklist.py, notify.py, jobs.py, logsetup.py   Smaller helpers.
+  fakeapi.py    In-process fake Google (OAuth + Photos + Drive about) with fault injection
+                (429, 5xx, hangs, dropped connections, lost replies, quota, outages,
+                storage full, dedupe, pre-existing items). Used by tests and the self-test.
+  fixtures.py   Generates test media (JPEG/HEIC/video, EXIF dates) and snapshots trees to
+                prove the source never changes.
+  static/       index.html, app.js (plain JS, no build step), styles.css, icon.png.
+                simpleModel()/renderSimple() drive the simple view; SIMPLE_ACTS maps buttons.
+  scripts/install_tools.sh   Installs ffmpeg/exiftool into ~/PhotoMover/tools.
+
+tests/          pytest. conftest.py gives fixtures: db, fake (FakeGoogle), drive, and so on.
+                The names say what each file covers (test_uploader, test_fixers,
+                test_review2_chaos, test_review2_scale, test_upload_during_scan,
+                test_background, test_ui_static, ...).
+DECISIONS.md    Every judgement call made while building, for the owner to review. Add to it.
+README.md       User and developer guide. INSTALL-MAC.md: install steps for the Mac app.
+SETUP.md        One-time Google Cloud setup (OAuth client) for the owner.
+```
+
+### Ledger file states (db.py)
+
+`discovered → ready | skipped | needs_fix | duplicate → queued → uploading →
+uploaded_bytes → done → verified`, plus `failed`. `done` requires Google to have confirmed
+creation: never jump from `uploading` to `done`. Videos over 10 GB are
+`needs_fix / too_big_video`. Their pieces live in the `parts` table (`pending, uploading,
+uploaded_bytes, done, failed, verified`). The file becomes `done` when all its pieces are done.
+
+### Important kv keys and settings
+
+- kv `upload_wanted`: set when an upload starts. Cleared on finish, error, Stop, Quit and
+  auto-cancel. If it is still set at startup, the upload was interrupted, so auto-resume runs.
+- kv `confirmed_account`: the account the owner confirmed (rule 6).
+- kv `fixed_copies_album_id`, `work_dirs_used`, `journal_replay_pending`.
+- Settings (config.DEFAULT_SETTINGS), among others:
+  - `album_mode` folders | flat
+  - `upload_order` small_first | by_folder
+  - `date_fix` as_is (default) | fix
+  - `big_video_action` split | reencode | skip
+  - `prepare_ahead_pieces` (2)
+  - `upload_during_scan` (false)
+  - `auto_resume` (true)
+  - `start_at_login` (true)
+  - `work_dir`, `work_dir_max_gb` (40), `min_free_gb` (15)
+  - `concurrency` / `concurrency_auto`, `bandwidth_limit_mbps`
+  - `expected_domain` (studentrelief.ca)
+
+### Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `PHOTOMOVER_HOME` | Data folder (default `~/PhotoMover`). Use a temp dir for experiments. |
+| `PHOTOMOVER_FAKE_GOOGLE=<url>` | Point every Google endpoint at a FakeGoogle. |
+| `PHOTOMOVER_MEMORY_KEYRING=1` | Tokens in memory, not the Keychain (ignored on macOS). WSL test mode sets it. |
+| `PHOTOMOVER_VOLUMES_ROOT` | Where drives are mounted (`/Volumes`; WSL uses `/mnt`). |
+| `PHOTOMOVER_FAKE_MAC=1` | Pretend diskutil exists (tests). |
+| `PHOTOMOVER_APP_BUNDLE` | Set by the .app: its path, used for the login item. |
+| `PHOTOMOVER_BACKGROUND_CHILD=1` | Internal: marks the detached server process. |
+
+## 6. Key behaviours and why (details in DECISIONS.md)
+
+- **Order:** photos before videos, small files first, grouped by album so batchCreate calls
+  are full (each call costs quota; 10,000 requests a day).
+- **Upload tokens** last 24 h. Anything older than 20 h is re-uploaded unless a create was
+  already attempted. In that case the album is checked first (rule 7 exception).
+- **Never double-upload:** the journal plus the lost-reply album check plus same-size
+  fingerprinting. Google also dedupes identical bytes.
+- **Big videos:** split with `ffmpeg -c copy` at keyframes, into pieces of about 9 GB named
+  "name (part 1 of 3).mp4", with creation time shifted per piece. Only one ffmpeg runs at a
+  time (`_piece_lock`). A piece counts as ready only if written under a temporary name,
+  renamed, and its size matches the ledger. Pieces are deleted after Google confirms them.
+- **Space guard:** `fixers.reserve_space` enforces both the work-folder cap and the minimum
+  free disk. When short, the upload waits with a plain message instead of failing.
+- **Date fixes default to "as is"**, because a fixed copy is a different file. Google then
+  can't match it to the original, and the copy has a different checksum. It is the owner's
+  choice in Settings.
+- **Background mode:** `python -m photomover --background` spawns a detached server
+  (`start_new_session`), waits until `app.url` answers, then opens the window or browser and
+  exits. The window is just a view: closing it never stops an upload. Only Quit does
+  (`/api/shutdown`).
+- **WSL test mode:** WSL stops Ubuntu shortly after its last window closes. The launcher
+  starts a hidden `wsl.exe ... sh -c "while [ -f running.flag ]; do sleep 30; done"`
+  keep-alive via powershell.exe, which ends after Quit. Tokens are in memory, so after a
+  restart the user must sign in again; auto-resume shows "Sign in to continue". **The
+  keep-alive is not yet verified by the tester.**
+
+## 7. How to develop and test
+
+```bash
+# one-time: uv (https://docs.astral.sh/uv/) installs Python 3.12 and the dependencies
+uv sync
+
+uv run pytest -q                       # full suite, about 10 min, needs ffmpeg + exiftool on PATH
+uv run pytest -q tests/test_fixers.py  # one file
+uv run ruff check photomover tests
+node --check photomover/static/app.js
+
+# the app against the fake Google (throwaway data folder; sign-in completes instantly)
+PHOTOMOVER_HOME=/tmp/pm-dev uv run python scripts/dev_ui_fake_google.py 8765
+
+# self-test: generates fake photos and runs the whole pipeline against the fake Google
+uv run python -m photomover selftest
+
+# Mac app zip (any OS; the result only runs on a Mac)
+uv run python macapp/build_app.py      # -> dist/Photo-Mover-mac.zip
+
+# plain release zip of the project (for WSL testing)
+git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
+```
+
+- Tests that need ffmpeg or exiftool are skipped when the tools are missing. Install them
+  (`apt-get install ffmpeg libimage-exiftool-perl`) so nothing is skipped silently.
+- Playwright browser checks of the UI were run from scratch scripts, not kept in the repo.
+  For UI changes, start the dev UI and drive it with Playwright: the simple-view flow, every
+  state card, and widths from 730 to 1400 px. The card grid stacks below 940 px.
+- **CI:** pushing to `main` runs `.github/workflows/mac-app.yml` on `macos-latest`. Watch it
+  with `gh run list -R psekh007/Google-photos-mass-uploader`. Download screenshots with
+  `gh run download <id>`. Running it manually with `full_tests: true` also runs the whole
+  suite on macOS.
+- A test that reads function source by line number can fail if you edit files *while* the
+  suite runs. Don't edit during a full run.
+
+## 8. Gotchas we hit (don't repeat them)
+
+- In a nested function, assigning a variable from the outer scope needs `nonlocal`, or you
+  get UnboundLocalError (auto-resume give-up timer).
+- Timing tests must not race background threads. Make intervals module constants and
+  monkeypatch them (`AUTO_RESUME_RETRY`).
+- Test photos must be at least 256×256, or they are marked `too_small`. Use 640×480.
+- Bash on macOS CI: `${URL%%/?*}` is a glob; escape it as `${URL%%/\?*}`. CI images need a
+  venv (pip is "externally managed").
+- pywebview: set the Dock icon *after* `webview.start` (`AppHelper.callAfter`), or it is blank.
+- Windows display scaling squeezed the step cards. The fix was the 940 px breakpoint, not
+  caching (every response is already `no-store`).
+- In background mode, "Photo Mover 0.1.0 starting" is logged twice (launcher plus server).
+  This is expected.
+
+## 9. Roadmap (in rough priority order; update as you go)
+
+1. **Human test on a real Mac** (owner arranging). Covers the gaps listed in section 4. Fix
+   whatever it finds.
+2. **Tester to verify:**
+   - the WSL keep-alive (9e4d056)
+   - "Sign in to continue" auto-resume (9e4d056)
+   - big-video prepare-ahead (029083b)
+   - Terminal self-close (9cc8191, Mac only)
+3. **Live Photos:**
+   - upload both halves next to each other in the same batchCreate;
+   - count Android motion photos and never send them through a date-fix copy (that would
+     break them);
+   - document it.
+4. Opt-in Live Photo → Motion Photo conversion, with a preview.
+5. Opt-in enlarging of too-small photos (under 256 px), with a local thumbnail preview and
+   checkboxes.
+6. Per-album "already in your library" reporting. Depends on the tester's finding about
+   whether matched items appear in the folder albums. There is no API way to add items the
+   app didn't create.
+7. WSL test mode: check free space against `/mnt/c`, not just the Linux disk.
+8. Faster analysis: run exiftool in parallel.
+9. Optional: a menu-bar status item for the Mac app.
+
+## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-18 (build session, owner's account).**
+  - Big videos are now split ahead of their turn (029083b): `uploader._prepare_loop`,
+    setting `prepare_ahead_pieces`, test
+    `test_big_video_pieces_are_prepared_ahead_and_reused`.
+  - Auto-resume shows "Sign in to continue" and never gives up while waiting for the person
+    (9e4d056).
+  - WSL keep-alive added (9e4d056).
+  - The Terminal window closes itself after a background start (9cc8191).
+  - Added this CLAUDE.md and `scripts/dev_ui_fake_google.py`.
+  - The full suite passed apart from one timing race in `test_background`, which was fixed
+    and re-run. Mac CI is green as of 13b336e. Check the run for the newest commit.
+  - The tester was mid-way through a large real upload on 0ab5d7a (about 3,600 files and
+    46 GB done, 0 failures, a few big videos left). They will update after it finishes.
+  - Next: wait for the tester's results on the items in roadmap #2, then work through the
+    roadmap.
