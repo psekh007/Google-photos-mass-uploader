@@ -150,6 +150,9 @@ class Uploader:
         self._create_fail_streak = 0
         self._create_rate_wait = 0.0
         self.pace = BigVideoPace(db)
+        self._limit_tries = 0  # checks with Google while it limits new items (shown on screen)
+        self._limit_last = 0.0
+        self._limit_next = 0.0
         self._last_batch: list[Unit] = []  # the batch being sent (named in rate-limit log lines)
         self._create_rate_since = 0.0  # when the current run of "too many requests" on creates began
         self._outage: list[tuple[float, Any]] = []
@@ -1362,6 +1365,17 @@ class Uploader:
             first = min(u.size for u in self._create_q)
         return first > self.pace.allowance() and not self.pace.window_empty()
 
+    def limit_info(self) -> dict[str, Any] | None:
+        """While Google limits new items: since when, how often we checked, and the next check."""
+        if not self._limit_tries:
+            return None
+        try:
+            since = float(self.db.get_kv("google_limit_since") or self._limit_last)
+        except (TypeError, ValueError):
+            since = self._limit_last
+        return {"since": since, "tries": self._limit_tries, "last_try": self._limit_last,
+                "next_try": self._limit_next, "now": time.time()}
+
     def _big_backlog(self) -> int:
         with self._lock:
             return (sum(u.size for u in self._create_q if u.size >= BIG_CREATE_BYTES)
@@ -1561,6 +1575,7 @@ class Uploader:
             self.db.set_kv("google_limit_since", None)
         self._create_rate_wait = 0.0
         self._create_rate_since = 0.0
+        self._limit_tries = 0
         done_entries = []
         storage_full = False
         unconfirmed: list[Unit] = []
@@ -1677,6 +1692,9 @@ class Uploader:
                 # Google: wait at least 30 s after a 429. Ordinary slowdown, not a failure.
                 wait = min(CREATE_RATE_MAX, max(CREATE_RATE_MIN, e.retry_after or 0, self._create_rate_wait * 2))
                 self._create_rate_wait = wait
+                self._limit_tries += 1
+                self._limit_last = time.time()
+                self._limit_next = time.time() + wait
                 busy = "concurrent write" in f"{e.args[0]} {e.detail}".lower()
                 if not self._create_rate_since:
                     self._create_rate_since = time.monotonic()
@@ -1703,6 +1721,7 @@ class Uploader:
                 return
             self._create_rate_wait = 0.0
             self._create_rate_since = 0.0
+            self._limit_tries = 0
             if e.kind == "storage":
                 self._wait("storage", 1800, "Google storage for this account is full. Free up space or add "
                            "storage, then press Resume.")
@@ -1858,7 +1877,7 @@ class Uploader:
             "auto": bool(self.settings.get("concurrency_auto", True)), "limit_bps": self.throttle.rate,
             "speed_bps": sp, "inflight": inflight, "pending_creates": pending, "session": dict(self.stats),
             "quota": self.quota.snapshot(), "kept_awake": self.awake.active,
-            "preparing": self.preparing, "pacing": self.pacing_info(),
+            "preparing": self.preparing, "pacing": self.pacing_info(), "limit": self.limit_info(),
         }
 
 

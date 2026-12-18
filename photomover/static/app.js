@@ -577,6 +577,12 @@ function prepText(up) {
   const out = [];
   const p = up && up.preparing;
   if (p) out.push(`Preparing big video ${p.video} of ${p.videos} (piece ${p.piece} of ${p.pieces}) so it is ready when its turn comes.`);
+  const L = up && up.phase === "waiting_google" && up.limit;
+  if (L) {
+    const now = L.now || Date.now() / 1000, next = Math.max(0, L.next_try - now);
+    out.push(`Still working: waiting for Google ${hdur(now - L.since)} so far, checked ${hn(L.tries)} time${L.tries === 1 ? "" : "s"}, ` +
+      (next > 1 ? `next check in ${hdur(next)}.` : "checking now."));
+  }
   const q = up && up.pacing;
   if (q) out.push(`Google accepts about ${Math.round(q.rate_gb_per_hour)} GB of large videos per hour, so they are added gradually: ${hb(q.waiting_bytes)} waiting, about ${hdur(q.eta_s)}.`);
   return out.join(" ");
@@ -892,6 +898,25 @@ function simpleModel(d) {
     if (!["uploading", "preparing", "retrying", "waiting_scan"].includes(ph) && up.message) m.msg = up.message;
     if (ph === "daily_limit" && up.resume_at) m.msg += " It continues by itself around " + new Date(up.resume_at).toLocaleString() + ".";
     m.hint = [ph === "uploading" && left ? "About " + hdur(left) + " left at the current speed." : "", prepText(up)].filter(Boolean).join(" ");
+    if (ph === "waiting_google" && up.limit) {
+      // Google's limit can last hours: show plainly that Photo Mover is alive and keeps trying.
+      const L = up.limit, now = L.now || Date.now() / 1000;
+      const next = Math.max(0, L.next_try - now);
+      m.title = "Still working — waiting for Google";
+      m.ringOpts.busy = true;
+      m.msg = "Google Photos has asked Photo Mover to slow down for a while. This is a normal Google limit after a lot of " +
+        "videos, and it lifts by itself, often within a few hours. Photo Mover keeps checking automatically and continues the " +
+        "moment Google is ready. You don't need to do anything, and nothing is lost." +
+        (d.background ? " You can close this window." : "");
+      m.hint = `Waiting ${hdur(now - L.since)} so far · checked with Google ${hn(L.tries)} time${L.tries === 1 ? "" : "s"} · ` +
+        `last check ${hdur(now - L.last_try)} ago · ` + (next > 1 ? `next check in ${hdur(next)}` : "checking now…") +
+        (pr ? ` · ${hn(pr.uploaded_files)} of ${hn(pr.uploaded_files + pr.remaining_files)} items already safe in Google Photos.` : "");
+    }
+    if (ph === "pacing") {
+      m.ringOpts.busy = true;
+      m.msg = "Photo Mover is adding the large videos a little at a time, because Google only accepts so many per hour. " +
+        "It keeps going by itself; you don't need to do anything.";
+    }
     if (job.running && job.kind === "scan") {
       // Moving while still looking: the totals grow as more photos are found.
       if (ph === "waiting_scan") m.title = "Moving your photos…";

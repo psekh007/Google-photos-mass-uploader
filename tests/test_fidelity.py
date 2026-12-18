@@ -311,3 +311,5 @@ def test_concurrent_write_limit_explains_itself(db, fake, tmp_path, monkeypatch)
                               "'photoslibrary.googleapis.com'.", 429, None, "RESOURCE_EXHAUSTED"))
     assert up.phase == "waiting_google"
     assert "still busy with earlier uploads" in up.message and "next try at" in up.message
+    info = up.limit_info()  # the screen's live "checked N times, next check in M min" line
+    assert info and info["tries"] == 1 and info["next_try"] > info["last_try"]

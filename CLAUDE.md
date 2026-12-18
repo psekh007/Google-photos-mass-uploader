@@ -366,6 +366,16 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-18 (build session). Clearer "waiting for Google" screen** (owner's request: the
+  client must see that Photo Mover is still working during Google's limit).
+  - Simple view, phase `waiting_google`: title "Still working — waiting for Google", a plain
+    explanation, and a live line updated every second over SSE: "Waiting 1 h 11 min so far ·
+    checked with Google 14 times · last check 3 min ago · next check in 6 min · N of M items
+    already safe".
+  - The data comes from `Uploader.limit_info()` (snapshot field `limit`).
+  - The `pacing` phase got a reassuring message too, and the detailed view shows the same
+    live line.
+
 - **2026-12-18 ~11:00 (build session).** The drive fix (f4bb1ca) was confirmed on WSL.
   - The concurrent-write 429 re-armed at ~09:28 right after ONE 2.76 GB create, about 150 GB
     into the day. It was still active at 10:56 on the last 3 parts (~21.8 GB).
