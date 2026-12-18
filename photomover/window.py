@@ -21,6 +21,21 @@ log = logging.getLogger("photomover.window")
 class Api:
     """Called from the page (window.pywebview.api.*)."""
 
+    _win: Any = None
+
+    def close_window(self) -> bool:
+        # After Quit: close the window right away instead of waiting for the watcher.
+        if self._win is None:
+            return False
+        threading.Timer(0.3, self._destroy).start()
+        return True
+
+    def _destroy(self) -> None:
+        try:
+            self._win.destroy()
+        except Exception:
+            pass
+
     def open_external(self, url: str) -> bool:
         # Google sign-in, reports and downloads open in the real browser. Only our own pages and
         # Google's sign-in page are allowed.
@@ -66,8 +81,10 @@ def run(url: str) -> int:
     if isinstance(with_settings, dict):
         with_settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
         with_settings["ALLOW_DOWNLOADS"] = True
-    win = webview.create_window(config.APP_NAME, url, js_api=Api(), width=1180, height=880,
+    api = Api()
+    win = webview.create_window(config.APP_NAME, url, js_api=api, width=1180, height=880,
                                 min_size=(700, 560), text_select=True)
+    api._win = win
 
     def watch() -> None:
         # Quit inside Photo Mover stops the server: then close this window too.

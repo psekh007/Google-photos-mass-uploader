@@ -307,7 +307,8 @@ $("quit").onclick = (e) => guarded(e.target, async () => {
   if (!confirm(q)) return;
   if (ES) ES.close();
   await api("/api/shutdown", { body: {} });
-  document.body.innerHTML = "<main><h2>Photo Mover has stopped.</h2><p>Your progress is saved. You can close this tab.</p></main>";
+  document.body.innerHTML = "<main><h2>Photo Mover has stopped.</h2><p>Your progress is saved." + (IN_APP() ? "" : " You can close this tab.") + "</p></main>";
+  if (IN_APP() && window.pywebview.api.close_window) { try { await window.pywebview.api.close_window(); } catch (err) { /* the window also closes by itself */ } }
 });
 async function exportReport() {
   const d = await api("/api/report", { body: {} });
@@ -681,7 +682,7 @@ async function startUpload() {
   const a = STATE && STATE.account;
   if (!a || !a.confirmed) { toast("Sign in and confirm the Google account first.", 8000); show("setup"); return; }
   const r = await api("/api/upload/start", { body: {} });
-  toast(r.note || ("Uploading to " + a.email + ". You can close this tab; the upload keeps going while the Terminal window is open."), 9000);
+  toast(r.note || ("Uploading to " + a.email + ". You can close this " + (IN_APP() ? "window" : "tab") + "; the upload keeps going. Only Quit stops it."), 9000);
   show("overview");
 }
 $("btn-upload").onclick = (e) => guarded(e.target, startUpload);
@@ -1243,7 +1244,7 @@ const SIMPLE_ACTS = {
     await api("/api/auth/signout", { body: {} });
   },
   pick: async () => {
-    if (STATE && STATE.platform === "darwin") toast("A window to choose the folder is opening — it may appear behind this browser.", 8000);
+    if (STATE && STATE.platform === "darwin") toast("A box to choose the folder is opening. If you don't see it, it may be behind this " + (IN_APP() ? "window" : "browser") + ".", 8000);
     let d = await api("/api/sources/pick", { body: {} });
     if (d.error && STATE && STATE.platform !== "darwin") {
       // No Mac folder window here (e.g. testing on a Windows PC): ask for the path instead.

@@ -459,7 +459,7 @@ def cli_sign_in(auth: AuthManager, open_browser: bool = True, timeout: float = 6
             try:
                 result["email"] = auth.complete(q.get("state", [""])[0], q.get("code", [None])[0],
                                                 q.get("error", [None])[0])
-                msg = f"Signed in as {result['email']}. You can close this tab and go back to the Terminal."
+                msg = f"Signed in as {result['email']}. You can close this tab and go back to Photo Mover."
             except AuthError as e:
                 result["error"] = e
                 msg = f"Sign-in failed: {e}"
