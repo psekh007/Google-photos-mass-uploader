@@ -366,6 +366,15 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-18 07:55 (build session).** The tester installed 4990576 at 07:50. The
+  concurrent-write 429 had repeated every 600 s until then.
+  - After sign-in, the run restarted at 07:51:32 with no 429s since. Big items are being
+    created one at a time; the ledger went from 104.6 to 121.2 GB.
+  - We can't tell whether Google's lock simply expired (about 5¾ h after it began) or the
+    one-big-item-per-request change avoided it. Keep the change either way.
+  - Still open: whether the 502-marked parts 3/4 of file 317 go through on their old tokens.
+    Then the end-of-run report.
+
 - **2026-12-18, after the concurrent-write finding (build session).** The trigger was ONE
   batchCreate at 02:07:34 holding 5 large videos (about 24.5 GB). The first 429 came 77 s
   later. An earlier create with 2 pieces (11.6 GB) did not trigger it. Changes:
