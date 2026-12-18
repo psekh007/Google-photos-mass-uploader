@@ -376,6 +376,13 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-18 late night, cont. First-launch retest PASSED on the real Mac (ceaefd3).** Box
+  appeared on the first launch after Open Anyway, moved to Applications, window up ~9 s later;
+  app-launch.log showed every step; no quarantine on the copy. Wording fixes (c5460ff): the window
+  closes itself right after Quit (`Api.close_window` in window.py, called from app.js); in-app
+  texts say "window", not "tab"/"browser". Open, minor: the folder chooser starts in /Volumes
+  (right for the client's drive; test folders elsewhere need Cmd+Shift+G). Tester continuing Part B.
+
 - **2026-12-18 late night (finishing session). Silent first launch fixed (ceaefd3).**
   - Mac tester on 7eb5766: the first launch after Open Anyway quit after ~9 s with exit 127
     (launchd 32512), with no box and no log. The second launch worked (box, move, window in ~33 s).
