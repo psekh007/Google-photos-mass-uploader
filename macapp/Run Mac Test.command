@@ -50,7 +50,7 @@ if [ $HAD_TEST_APP -eq 0 ]; then
 fi
 xattr -p com.apple.quarantine "$APP" > "$OUT/kit-quarantine.txt" 2>&1
 
-export PM_NO_PAUSE=1
+export PM_NO_PAUSE=1 PM_KIT=1
 bash "$APP/Contents/Resources/app/Photo Mover.command" mactest --out "$OUT" --app "$APP_ARG" 2>&1 | tee "$OUT/terminal.txt"
 STATUS=${PIPESTATUS[0]}
 cp "$HOME/PhotoMover/logs/launcher.log" "$HOME/PhotoMover/logs/app-start.log" "$OUT/" 2>/dev/null

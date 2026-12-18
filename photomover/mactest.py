@@ -141,9 +141,21 @@ def pretend_drive(run: Run, work: Path) -> tuple[str, str]:
     from .uploader import Uploader
 
     dmg = work / "pm-test-drive.dmg"
-    r = sh(["hdiutil", "create", "-size", "300m", "-fs", "ExFAT", "-volname", "PM Test Drive", str(dmg)], 180)
+    errors = []
+    for fs in ("ExFAT", "HFS+", "APFS"):  # exFAT is what most photo drives use; others as a fallback
+        for where in (work, Path.home() / "Library" / "Caches"):
+            dmg = where / "pm-test-drive.dmg"
+            dmg.unlink(missing_ok=True)
+            r = sh(["hdiutil", "create", "-size", "300m", "-fs", fs, "-volname", "PM Test Drive", str(dmg)], 180)
+            if r.returncode == 0:
+                break
+            errors.append(f"{fs} in {where.name}: {r.stderr.strip()}")
+        if r.returncode == 0:
+            break
     if r.returncode:
-        return "fail", f"could not create the test disk image: {r.stderr.strip()}"
+        # Some virtual Macs (like GitHub's) don't allow disk images at all; a real Mac does.
+        return "warn", "could not create a test disk image, so this step was skipped: " + " | ".join(errors)
+    run.note(f"    test disk image created ({fs})")
 
     def attach() -> str:
         a = sh(["hdiutil", "attach", "-plist", "-nobrowse", str(dmg)], 120)

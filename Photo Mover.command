@@ -186,7 +186,7 @@ fi
 status=$?
 log "photomover exited with status $status"
 echo
-if [ $status -ne 0 ] && [ $status -ne 130 ]; then
+if [ $status -ne 0 ] && [ $status -ne 130 ] && [ -z "$PM_KIT" ]; then
     echo "Photo Mover stopped with an error (code $status)."
     echo "Logs are in: $HOME/PhotoMover/logs"
     echo "To check the setup, run:  \"$0\" doctor"
