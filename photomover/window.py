@@ -84,8 +84,17 @@ def run(url: str) -> int:
                 return
 
     threading.Thread(target=watch, name="window-watch", daemon=True).start()
+    def after_start() -> None:
+        # pywebview sets up the Mac app object in start(): set the name/icon after that, on the main thread.
+        try:
+            from PyObjCTools import AppHelper  # type: ignore[import-not-found]
+
+            AppHelper.callAfter(_set_app_identity)
+        except Exception:
+            log.debug("Could not schedule the icon", exc_info=True)
+
     try:
-        webview.start()
+        webview.start(after_start)
     except Exception:
         log.exception("The app window failed; opening the browser instead")
         mac.open_url(url)
