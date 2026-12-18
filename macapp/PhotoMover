@@ -1,0 +1,56 @@
+#!/bin/bash
+# Photo Mover.app's start program. It runs the same setup as "Photo Mover.command" (first run:
+# installs a private Python, packages and helper tools into ~/PhotoMover), without a Terminal
+# window, then starts Photo Mover in the background and shows its window. Closing the window never
+# stops an upload; only Quit inside Photo Mover does.
+#   PhotoMover           open Photo Mover (normal start, from Finder/Dock)
+#   PhotoMover --login   started at login: continue an interrupted upload, show no window
+APP="$(cd -- "$(dirname -- "$0")/../.." && pwd -P)"
+APP_DIR="$APP/Contents/Resources/app"
+export PHOTOMOVER_APP_BUNDLE="$APP"
+export PM_NO_PAUSE=1
+OUT="$HOME/PhotoMover/logs/app-start.log"
+mkdir -p "$HOME/PhotoMover/logs"
+
+dialog() {  # message, [buttons]
+    /usr/bin/osascript - "$1" <<'OSA' >/dev/null 2>&1
+on run argv
+    display dialog (item 1 of argv) with title "Photo Mover" buttons {"OK"} default button 1 with icon caution
+end run
+OSA
+}
+
+case "$APP" in
+    /Volumes/*)
+        dialog "Please drag Photo Mover into your Applications folder first, then open it from there.
+
+(It must not run from a USB stick or the photo drive, so that nothing is ever written to that drive.)"
+        exit 1 ;;
+esac
+case "$APP" in
+    */AppTranslocation/*)
+        dialog "Please drag Photo Mover into your Applications folder, then open it from there.
+
+(macOS runs downloaded apps from a temporary place until they are moved.)"
+        exit 1 ;;
+esac
+
+MODE="--app-window"
+[ "$1" = "--login" ] && MODE="--app-login"
+
+if [ "$MODE" = "--app-window" ] && [ ! -d "$HOME/PhotoMover/venv" ]; then
+    # First start: setup takes a few minutes and has no window yet.
+    /usr/bin/osascript -e 'display notification "Setting up Photo Mover for the first time. This takes a few minutes; its window opens by itself." with title "Photo Mover"' >/dev/null 2>&1
+fi
+
+bash "$APP_DIR/Photo Mover.command" "$MODE" > "$OUT" 2>&1
+status=$?
+if [ $status -ne 0 ] && [ "$MODE" = "--app-window" ]; then
+    msg="$(grep -v '^ *$' "$OUT" | grep -v '^===' | tail -n 6)"
+    dialog "Photo Mover could not start.
+
+$msg
+
+Details are in the PhotoMover folder in your home folder (logs)."
+fi
+exit $status

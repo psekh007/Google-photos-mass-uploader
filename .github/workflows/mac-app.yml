@@ -1,0 +1,90 @@
+name: Mac app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_tests:
+        description: "Also run the whole test suite on macOS"
+        type: boolean
+        default: false
+
+jobs:
+  build-and-smoke-test:
+    runs-on: macos-14   # Apple Silicon
+    timeout-minutes: 40
+    env:
+      PM_SKIP_TOOLS: ""   # exercise the real exiftool/ffmpeg install
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Photo Mover.app
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 macapp/build_app.py
+
+      - name: Install it like a user would (unzip into Applications)
+        run: |
+          ditto -x -k dist/Photo-Mover-mac.zip "$RUNNER_TEMP/unzipped"
+          rm -rf "/Applications/Photo Mover.app"
+          cp -R "$RUNNER_TEMP/unzipped/Photo Mover.app" /Applications/
+          test -x "/Applications/Photo Mover.app/Contents/MacOS/PhotoMover"
+          plutil -lint "/Applications/Photo Mover.app/Contents/Info.plist"
+
+      - name: First start (setup + background server, no window)
+        env:
+          PHOTOMOVER_APP_BUNDLE: /Applications/Photo Mover.app
+        run: |
+          APP_DIR="/Applications/Photo Mover.app/Contents/Resources/app"
+          PM_NO_PAUSE=1 bash "$APP_DIR/Photo Mover.command" --background --no-browser
+          URL=$(cat ~/PhotoMover/app.url)
+          TOKEN=${URL##*t=}
+          BASE=${URL%%/?*}
+          sleep 3
+          curl -fsS -H "X-PM-Token: $TOKEN" "$BASE/api/state" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['background'] is True; print('server ok', d['version'], 'tools', d['tools'])"
+          ls -la ~/Library/LaunchAgents/ || true
+          test -f ~/Library/LaunchAgents/app.photomover.resume.plist
+          ~/PhotoMover/venv/bin/python -c "import webview, AppKit; print('pywebview', webview.__version__ if hasattr(webview,'__version__') else 'ok')"
+          ~/PhotoMover/tools/bin/ffmpeg -version | head -1
+          exiftool -ver || "$HOME/PhotoMover/tools/Image-ExifTool-13.69/exiftool" -ver
+
+      - name: Open the app window and take a screenshot
+        run: |
+          "/Applications/Photo Mover.app/Contents/MacOS/PhotoMover" &
+          sleep 25
+          screencapture -x "$RUNNER_TEMP/window.png" || true
+          pgrep -fl "photomover" || true
+          # The window process must still be running (it would exit on a crash).
+          pgrep -f "photomover --background --window" >/dev/null
+          cat ~/PhotoMover/logs/app-start.log | tail -20 || true
+
+      - name: Quit from inside the app
+        run: |
+          URL=$(cat ~/PhotoMover/app.url); TOKEN=${URL##*t=}; BASE=${URL%%/?*}
+          curl -fsS -X POST -H "X-PM-Token: $TOKEN" -H "Content-Type: application/json" -d '{}' "$BASE/api/shutdown"
+          for i in $(seq 1 30); do [ -f ~/PhotoMover/app.url ] || break; sleep 1; done
+          test ! -f ~/PhotoMover/app.url
+          sleep 8
+          ! pgrep -f "photomover --background --window" >/dev/null   # the window closed by itself
+
+      - name: Login item starts nothing when no upload was interrupted
+        run: |
+          "/Applications/Photo Mover.app/Contents/MacOS/PhotoMover" --login
+          sleep 3
+          test ! -f ~/PhotoMover/app.url
+
+      - name: Full test suite on macOS
+        if: ${{ inputs.full_tests }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          ~/PhotoMover/tools/uv run --frozen pytest -q -x
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: photo-mover-mac
+          path: |
+            dist/Photo-Mover-mac.zip
+            ${{ runner.temp }}/window.png
+            ~/PhotoMover/logs/

@@ -236,6 +236,8 @@ DEFAULT_SETTINGS: dict[str, object] = {
     # After Photo Mover was interrupted mid-upload (power cut, restart, crash), continue by itself
     # the next time it starts (after a short countdown that can be cancelled).
     "auto_resume": True,
+    # Photo Mover.app only: start in the background at login when an upload was interrupted.
+    "start_at_login": True,
     # albums & order
     "album_mode": "folders",  # folders | flat
     "upload_order": "small_first",  # small_first (photos small->large, then videos) | by_folder

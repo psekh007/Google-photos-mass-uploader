@@ -141,6 +141,13 @@ export PATH="$PATH:$TOOLS_DIR/bin:$TOOLS_DIR/Image-ExifTool-13.69"
 
 # ---------------------------------------------------------------- run
 echo
+if [ "$1" = "--app-window" ]; then
+    # Photo Mover.app: background server + the app's own window (this process stays the window).
+    exec "$UV" run --frozen --no-dev python -m photomover --background --window
+fi
+if [ "$1" = "--app-login" ]; then
+    exec "$UV" run --frozen --no-dev python -m photomover --background --only-if-interrupted --no-browser
+fi
 if [ $# -eq 0 ]; then
     # The normal start: Photo Mover runs in the background, so closing this window (or the
     # browser) never stops an upload. Only Quit inside Photo Mover does.

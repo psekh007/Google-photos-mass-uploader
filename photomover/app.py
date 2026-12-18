@@ -526,6 +526,8 @@ def create_app(st: AppState) -> FastAPI:
         if changed:
             st.db.event("settings_changed", "Changed: " + ", ".join(f"{k}={after[k]}" for k in changed
                                                                    if k != "ntfy_topic"))
+        if "start_at_login" in changed or "auto_resume" in changed:
+            sync_login_item(st)
         if config.PREFLIGHT_SETTINGS & set(changed):
             # Re-decide from what's already in the ledger: no need to re-read the drive.
             result["reclassified"] = scanner.reclassify(st.db)["changed"]
@@ -815,6 +817,19 @@ def create_app(st: AppState) -> FastAPI:
 
 
 # --------------------------------------------------------------------------- server runner
+
+
+def sync_login_item(st: AppState) -> str:
+    """Photo Mover.app on a Mac: keep the "continue after a restart" login item in line with settings."""
+    app_path = os.environ.get("PHOTOMOVER_APP_BUNDLE")
+    if not (mac.IS_MAC and app_path):
+        return "not an app"
+    s = st.db.get_settings()
+    try:
+        return mac.sync_login_agent(bool(s.get("start_at_login", True) and s.get("auto_resume", True)), app_path)
+    except Exception as e:
+        log.warning("Login item update failed: %s", e)
+        return f"failed: {e}"
 
 
 def schedule_auto_resume(st: AppState, delay: float = AUTO_RESUME_DELAY) -> bool:

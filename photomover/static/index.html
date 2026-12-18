@@ -305,6 +305,11 @@
       <span><b>Continue by itself</b><br><span class="muted small">After a power cut, a restart or a crash in the middle of
       moving photos, Photo Mover continues where it stopped the next time it starts (after a 15-second countdown you
       can cancel). Stopping or quitting it yourself is always respected.</span></span></label>
+    <label class="opt"><input type="checkbox" data-set="start_at_login">
+      <span><b>Also after the Mac restarts</b> (Photo Mover app only)<br><span class="muted small">When the Mac starts
+      again after a power cut, Photo Mover starts by itself in the background, but only if it was moving photos.
+      Keep the Mac on its charger; for power cuts, System Settings → Energy → "Start up automatically after a
+      power failure" makes the Mac turn itself back on (Photo Mover doesn't change that setting).</span></span></label>
 
     <h2>Notifications</h2>
     <label class="opt"><input type="checkbox" data-set="notify_mac"><span><b>Mac notifications</b> when the upload finishes or needs attention</span></label>

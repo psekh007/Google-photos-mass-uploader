@@ -133,3 +133,29 @@ def test_background_server_survives_its_launcher(tmp_path):
     finally:
         call("/api/shutdown", {})
     assert _wait(lambda: not (home / "app.url").exists(), 30), "background server did not quit"
+
+
+def test_login_item(tmp_path, monkeypatch):
+    import plistlib
+
+    from photomover import mac
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app = tmp_path / "Applications" / "Photo Mover.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    (app / "Contents" / "MacOS" / "PhotoMover").write_text("#!/bin/bash\n")
+    assert mac.sync_login_agent(True, str(app)) == "on"
+    pl = plistlib.loads(mac.login_agent_path().read_bytes())
+    assert pl["ProgramArguments"] == [str(app / "Contents" / "MacOS" / "PhotoMover"), "--login"]
+    assert mac.sync_login_agent(False, str(app)) == "off" and not mac.login_agent_path().exists()
+    # Not from a temporary place (quarantine translocation) or a USB drive.
+    assert "Applications" in mac.sync_login_agent(True, "/private/var/folders/x/AppTranslocation/y/Photo Mover.app")
+    assert not mac.login_agent_path().exists()
+
+
+def test_upload_was_interrupted(db):
+    from photomover.__main__ import _upload_was_interrupted
+
+    assert _upload_was_interrupted() is False
+    db.set_kv(appm.UPLOAD_WANTED, "1")
+    assert _upload_was_interrupted() is True

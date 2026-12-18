@@ -546,15 +546,25 @@ def _launch_background(args: argparse.Namespace) -> int:
     import subprocess
 
     uf = _url_file()
+
+    def show(url: str) -> int:
+        if args.window:
+            from . import window
+
+            return window.run(url)
+        if not args.no_browser:
+            _open_browser(url)
+        return 0
+
+    if args.only_if_interrupted and not _upload_was_interrupted():
+        return 0  # started at login: nothing to continue, so don't run in the background
     lock = _acquire_lock()
     if lock is None:  # already running (or just starting): show it
         for _ in range(150):
             url = uf.read_text().strip() if uf.exists() else ""
             if url and _alive(url):
                 print("Photo Mover is already running in the background. Opening its window.")
-                if not args.no_browser:
-                    _open_browser(url)
-                return 0
+                return 0 if args.only_if_interrupted else show(url)
             time.sleep(0.2)
         print("Photo Mover is still starting or stopping. Wait a minute, then open it again.")
         return 1
@@ -594,16 +604,44 @@ def _launch_background(args: argparse.Namespace) -> int:
     print("  To open it again, start Photo Mover again (or use this link):")
     print(f"  {url}")
     print("=" * 70)
-    if not args.no_browser:
-        _open_browser(url)
-    return 0
+    return 0 if args.only_if_interrupted else show(url)
+
+
+def _upload_was_interrupted() -> bool:
+    """Read-only peek at the ledger: was an upload running when Photo Mover last stopped?"""
+    import sqlite3
+
+    path = config.home_dir() / "ledger.sqlite3"
+    if not path.exists():
+        return False
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        try:
+            row = con.execute("SELECT value FROM kv WHERE key='upload_wanted'").fetchone()
+        finally:
+            con.close()
+        return bool(row and row[0])
+    except sqlite3.Error:
+        return True  # can't tell: start, and let the app decide
+
+
+def cmd_window(args: argparse.Namespace) -> int:
+    """Open the app window for a Photo Mover that is already running."""
+    uf = _url_file()
+    url = uf.read_text().strip() if uf.exists() else ""
+    if not url or not _alive(url):
+        print("Photo Mover is not running.")
+        return 1
+    from . import window
+
+    return window.run(url)
 
 
 def cmd_ui(args: argparse.Namespace) -> int:
     import uvicorn
 
     from . import db as dbm
-    from .app import clean_shutdown, create_app, schedule_auto_resume, startup_state
+    from .app import clean_shutdown, create_app, schedule_auto_resume, startup_state, sync_login_item
 
     if getattr(args, "background", False) and not os.environ.get(BACKGROUND_ENV):
         return _launch_background(args)
@@ -684,6 +722,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
         print("=" * 70)
         if st.recovery_message:
             print("NOTE:", st.recovery_message)
+        sync_login_item(st)
         if schedule_auto_resume(st):
             print("  It was interrupted while moving photos: it continues by itself in a few seconds.")
         if not args.no_browser:
@@ -718,6 +757,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-browser", action="store_true", help="don't open the browser")
     p.add_argument("--background", action="store_true",
                    help="run the app in the background (closing the window doesn't stop it)")
+    p.add_argument("--window", action="store_true", help="with --background: show the app window (Mac)")
+    p.add_argument("--only-if-interrupted", action="store_true",
+                   help="with --background: start only if an upload was interrupted (used at login)")
     p.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     p.add_argument("--no-exiftool", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-speed-test", action="store_true", help="with plan: skip the upload speed test")
@@ -733,7 +775,7 @@ def main(argv: list[str] | None = None) -> int:
                 "report": cmd_report, "sources": cmd_sources, "diagnostics": cmd_diagnostics,
                 "setup-client": cmd_setup_client, "signin": cmd_signin, "signout": cmd_signout,
                 "account": cmd_account, "plan": cmd_plan, "upload": cmd_upload, "verify": cmd_verify,
-                "retry": cmd_retry}
+                "retry": cmd_retry, "window": cmd_window}
     if args.cli:
         if args.command and args.command not in commands:
             args.paths = [args.command, *args.paths]

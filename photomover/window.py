@@ -1,0 +1,92 @@
+"""Photo Mover's own window on a Mac (no Terminal, no browser tab).
+
+The window only shows the app: the upload runs in the background server, so closing this window
+(or quitting it with Cmd-Q) never stops anything. Only Quit inside Photo Mover stops the server,
+and then this window closes by itself. Without pywebview (or if it fails), the browser is used.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from . import config, mac
+
+log = logging.getLogger("photomover.window")
+
+
+class Api:
+    """Called from the page (window.pywebview.api.*)."""
+
+    def open_external(self, url: str) -> bool:
+        # Google sign-in, reports and downloads open in the real browser. Only our own pages and
+        # Google's sign-in page are allowed.
+        if not (url.startswith("http://127.0.0.1:") or url.startswith("https://accounts.google.com/")):
+            log.warning("Refused to open an unexpected address")
+            return False
+        return mac.open_url(url)
+
+
+def _set_app_identity() -> None:
+    """Show "Photo Mover" (not "Python") in the menu bar and Dock, with our icon."""
+    try:
+        from AppKit import NSApplication, NSImage  # type: ignore[import-not-found]
+        from Foundation import NSBundle  # type: ignore[import-not-found]
+
+        info = NSBundle.mainBundle().infoDictionary()
+        if info is not None:
+            info["CFBundleName"] = config.APP_NAME
+        icon = Path(__file__).resolve().parent / "static" / "icon.png"
+        if icon.exists():
+            img = NSImage.alloc().initWithContentsOfFile_(str(icon))
+            if img is not None:
+                NSApplication.sharedApplication().setApplicationIconImage_(img)
+    except Exception:
+        log.debug("Could not set the app name/icon", exc_info=True)
+
+
+def _alive(url: str) -> bool:
+    from .__main__ import _alive as alive
+
+    return alive(url)
+
+
+def run(url: str) -> int:
+    try:
+        import webview  # type: ignore[import-not-found]
+    except Exception as e:
+        log.info("No app window available (%s); opening the browser instead", e)
+        mac.open_url(url)
+        return 0
+    _set_app_identity()
+    with_settings: Any = getattr(webview, "settings", None)
+    if isinstance(with_settings, dict):
+        with_settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
+        with_settings["ALLOW_DOWNLOADS"] = True
+    win = webview.create_window(config.APP_NAME, url, js_api=Api(), width=1180, height=880,
+                                min_size=(700, 560), text_select=True)
+
+    def watch() -> None:
+        # Quit inside Photo Mover stops the server: then close this window too.
+        misses = 0
+        while True:
+            time.sleep(2)
+            misses = 0 if _alive(url) else misses + 1
+            if misses >= 3:
+                log.info("Photo Mover was quit; closing its window")
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+                return
+
+    threading.Thread(target=watch, name="window-watch", daemon=True).start()
+    try:
+        webview.start()
+    except Exception:
+        log.exception("The app window failed; opening the browser instead")
+        mac.open_url(url)
+    return 0

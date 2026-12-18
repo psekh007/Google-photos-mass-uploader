@@ -1125,7 +1125,27 @@ const inFlight = new Set();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Open the sign-in tab straight away (still inside the click, so Safari allows it), then send it to
 // Google once Photo Mover has the address. `before` runs in between (e.g. stopping the upload).
+// Inside the Photo Mover app window (Mac), pages that need a real browser open there.
+const IN_APP = () => !!(window.pywebview && window.pywebview.api);
+const TOKEN = new URLSearchParams(location.search).get("t") || "";
+function openExternal(url) { return window.pywebview.api.open_external(url); }
+document.addEventListener("click", (e) => {
+  const a = e.target.closest && e.target.closest("a[href]");
+  if (!a || !IN_APP()) return;
+  const href = new URL(a.getAttribute("href"), location.href);
+  if (href.origin !== location.origin && !a.target) return;
+  e.preventDefault();
+  if (href.origin === location.origin && TOKEN) href.searchParams.set("t", TOKEN);  // the browser has no cookie
+  openExternal(href.toString());
+}, true);
 async function openSignin(before) {
+  if (IN_APP()) {
+    if (before) await before();
+    const r = await api("/api/auth/start", { body: {} });
+    await openExternal(r.url);
+    toast("Finish signing in in your browser, then come back to this window.", 12000);
+    return;
+  }
   let w = null;
   try { w = window.open("", "_blank"); } catch (e) { w = null; }
   if (w) { try { w.document.write("<p style='font:16px -apple-system,sans-serif;padding:24px'>Connecting to Google…</p>"); } catch (e) { /* ignore */ } }

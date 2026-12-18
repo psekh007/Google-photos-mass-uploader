@@ -8,3 +8,4 @@ client_secret*.json
 *.sqlite3
 !tests/data/*.sqlite3
 *.zip
+dist/

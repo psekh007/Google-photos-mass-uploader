@@ -515,3 +515,51 @@ def pmset_admin(key: str, value: str) -> tuple[bool, str]:
     if r.returncode != 0:
         return False, (r.stderr or b"").decode("utf-8", "replace").strip()[:200] or "cancelled"
     return True, ""
+
+
+# ---------------------------------------------------------------- start at login (Photo Mover.app)
+LOGIN_AGENT_LABEL = "app.photomover.resume"
+
+
+def login_agent_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{LOGIN_AGENT_LABEL}.plist"
+
+
+def sync_login_agent(enabled: bool, app_path: str | None) -> str:
+    """Make "continue after a restart" work: at login, start Photo Mover in the background, but
+    only if an upload was interrupted (the app then continues by itself). Returns a status line.
+
+    Only for the real app in a stable place: an app run from a disk image, Downloads quarantine
+    ("App Translocation") or a USB drive would leave a login item pointing nowhere."""
+    import plistlib
+
+    p = login_agent_path()
+    exe = Path(app_path or "") / "Contents" / "MacOS" / "PhotoMover"
+    stable = bool(app_path) and "/AppTranslocation/" not in str(app_path) and not str(app_path).startswith("/Volumes/")
+    if not enabled or not stable or not exe.exists():
+        if p.exists():
+            p.unlink(missing_ok=True)
+            log.info("Removed the login item")
+        if enabled and app_path and not stable:
+            return "Move Photo Mover into the Applications folder so it can continue after a restart."
+        return "off"
+    plist = {
+        "Label": LOGIN_AGENT_LABEL,
+        "ProgramArguments": [str(exe), "--login"],
+        "RunAtLoad": True,
+        "ProcessType": "Background",
+        "StandardOutPath": "/dev/null",
+        "StandardErrorPath": "/dev/null",
+    }
+    data = plistlib.dumps(plist)
+    try:
+        if not p.exists() or p.read_bytes() != data:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(p)
+            log.info("Login item installed: Photo Mover continues after a restart if it was moving photos")
+    except OSError as e:
+        log.warning("Could not install the login item: %s", e)
+        return f"could not install the login item: {e}"
+    return "on"
