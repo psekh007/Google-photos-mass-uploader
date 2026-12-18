@@ -282,7 +282,8 @@ uploaded_bytes, done, failed, verified`). The file becomes `done` when all its p
   starts a hidden `wsl.exe ... sh -c "while [ -f running.flag ]; do sleep 30; done"`
   keep-alive via powershell.exe, which ends after Quit. Tokens are in memory, so after a
   restart the user must sign in again; auto-resume shows "Sign in to continue". **The
-  keep-alive is not yet verified by the tester.**
+  keep-alive was confirmed working by the tester on c733b13. Ubuntu stayed running with no
+  window open. Not yet checked: that the helper exits after Quit.**
 
 ## 7. How to develop and test
 
@@ -339,11 +340,13 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 1. **Human test on a real Mac** (owner arranging). Covers the gaps listed in section 4. Fix
    whatever it finds.
-2. **Tester to verify:**
-   - the WSL keep-alive (9e4d056)
-   - "Sign in to continue" auto-resume (9e4d056)
-   - big-video prepare-ahead (029083b)
-   - Terminal self-close (9cc8191, Mac only)
+2. **Tester to verify** (tester is on c733b13):
+   - WSL keep-alive: Ubuntu stays running (done, works). Still to check: the helper exits
+     after Quit.
+   - "Sign in to continue" auto-resume: signing in started the run 4 s later. Works.
+   - Big-video prepare-ahead: ffmpeg started right at run start. Still to check: piece
+     timing, reuse of pieces at their turn, and the work folder being emptied afterwards.
+   - Terminal self-close (9cc8191): Mac only, needs the real-Mac test.
 3. **Live Photos:**
    - upload both halves next to each other in the same batchCreate;
    - count Android motion photos and never send them through a date-fix copy (that would
@@ -361,6 +364,15 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-18, later (build session).** Mac CI green on 9e4d056 and 029083b. The tester
+  installed c733b13:
+  - the WSL keep-alive works;
+  - auto-resume after a new sign-in works;
+  - prepare-ahead started splitting at run start;
+  - ledger at that point: done 3,605 (57.3 GB), 4 big videos waiting, 0 failed.
+
+  Waiting for the tester's report on big-video pieces and on Quit ending the keep-alive.
+
 - **2026-12-18 (build session, owner's account).**
   - Big videos are now split ahead of their turn (029083b): `uploader._prepare_loop`,
     setting `prepare_ahead_pieces`, test
@@ -371,7 +383,7 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
   - The Terminal window closes itself after a background start (9cc8191).
   - Added this CLAUDE.md and `scripts/dev_ui_fake_google.py`.
   - The full suite passed apart from one timing race in `test_background`, which was fixed
-    and re-run. Mac CI is green as of 13b336e. Check the run for the newest commit.
+    and re-run. Mac CI was green as of 13b336e.
   - The tester was mid-way through a large real upload on 0ab5d7a (about 3,600 files and
     46 GB done, 0 failures, a few big videos left). They will update after it finishes.
   - Next: wait for the tester's results on the items in roadmap #2, then work through the
