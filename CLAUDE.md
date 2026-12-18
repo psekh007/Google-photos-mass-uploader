@@ -366,6 +366,22 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-18 morning (build session).** The 429 is now identified. The 6eecccb log line read:
+  "RESOURCE_EXHAUSTED: Quota exceeded for quota 'concurrent write request' of service
+  'photoslibrary.googleapis.com'". That is Google's per-user concurrent-write limit, not the
+  daily quota. On 2026-12-17 Pacific the ledger counted 4,833 requests, under half of 10,000.
+  - Our creates are already serial: one batch-create thread, as Google's upload guide asks.
+  - The limit started at 02:08, right after the only creates of that hour (two big video
+    pieces, 18.2 GB). It lasted more than 4 h, through two app restarts and a WSL restart.
+  - Leading guess: Google is still processing those huge video items server-side and counts
+    that as an ongoing write.
+  - The tester was asked for: which items were created between 01:30 and 02:09; whether the
+    2 'uploading' rows have open resumable sessions; and whether the pieces still show as
+    "processing" on photos.google.com.
+  - If confirmed, the plan is: after creating very large videos, expect this 429, wait
+    without extra write attempts, and say so on screen. Do not bisect with extra creates.
+  - Auto-resume after sign-in was confirmed working: it started 16 s after sign-in.
+
 - **2026-12-18, overnight test results and fixes (build session).** Tester on c733b13:
   - 3,618 files (104.6 GB) done, 0 failed.
   - Both videos over 10 GB were split and uploaded.
