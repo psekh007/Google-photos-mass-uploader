@@ -192,7 +192,7 @@ The Terminal commands and the app can't run at the same time (they share the pro
 |---|---|
 | **ready** | Will upload. It may carry notes: date taken from file/folder name (written into a copy before upload only if you turn that on), no date found, TIFF/BMP may fail, Live Photo pair, has an .AAE/.XMP sidecar. |
 | **duplicate** | Byte-identical to another file on the drive(s). Only one copy is uploaded. The kept copy is the one with the best date information, then the shortest path. |
-| **needs_fix** | Video over 10 GB (listed as "will be split", not as "won't upload"). During the upload it is split losslessly into pieces under 10 GB ("Part 1 of 3"…) or, if you choose, re-encoded smaller. *Fix big videos…* on the Overview chooses. The original is never changed. |
+| **needs_fix** | Video over 10 GB (listed as "will be split", not as "won't upload"). During the upload it is split losslessly into pieces under 10 GB ("Part 1 of 3"…) or, if you choose, re-encoded smaller. *Fix big videos…* on the Overview chooses. The original is never changed. While other files upload, the next pieces are already being split (at most 2 waiting on disk, within the work-folder and free-space limits), so a big video starts uploading as soon as its turn comes. |
 | **skipped** | Photo over 200 MB or 200 MP, smaller than 256×256, unsupported type (PSD, WebM…), empty, unreadable, sidecar file, or not a photo/video. |
 
 Google limits (checked 2026-12-17 against the Photos Library API discovery document and Google's

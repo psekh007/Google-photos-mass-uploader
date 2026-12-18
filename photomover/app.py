@@ -55,6 +55,7 @@ log = logging.getLogger("photomover.app")
 UPLOAD_WANTED = "upload_wanted"
 AUTO_RESUME_DELAY = 15.0
 AUTO_RESUME_GIVE_UP = 15 * 60  # keep trying this long (e.g. Wi-Fi still connecting after a restart)
+AUTO_RESUME_RETRY = 30.0  # seconds between tries while it cannot continue yet
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "pm_token"
@@ -882,7 +883,7 @@ def schedule_auto_resume(st: AppState, delay: float = AUTO_RESUME_DELAY) -> bool
                             level="warning")
                 return
             st.auto_resume_note = why
-            st.auto_resume_at = time.time() + 30  # try again shortly (e.g. the internet is still connecting)
+            st.auto_resume_at = time.time() + AUTO_RESUME_RETRY  # try again shortly (e.g. the internet is still connecting)
 
     threading.Thread(target=run, name="auto-resume", daemon=True).start()
     return True

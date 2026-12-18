@@ -171,6 +171,9 @@ class Uploader:
         self._waiting: tuple[str, float] | None = None  # (kind, recheck at monotonic)
         self._error_notified = 0.0
         self.awake = mac.KeepAwake()
+        self.preparing: dict[str, Any] | None = None  # the big video being split ahead of its turn
+        self._prep_thread: threading.Thread | None = None
+        self._prep_backoff: dict[int, float] = {}  # part id -> monotonic time to try again
 
     # ------------------------------------------------------------------ controls
     @property
@@ -280,6 +283,9 @@ class Uploader:
         except Exception:
             log.warning("Work-folder cleanup failed", exc_info=True)
         self._update_rate()
+        if int(self.settings.get("prepare_ahead_pieces", 2)) > 0:
+            self._prep_thread = threading.Thread(target=self._prepare_loop, name="prepare-ahead", daemon=True)
+            self._prep_thread.start()
 
     def _finish_run(self, stop_reason: str) -> None:
         # Make sure nothing is left mid-air in memory: everything is already in the ledger.
@@ -928,9 +934,13 @@ class Uploader:
     def _ensure_piece(self, u: Unit, src: str) -> str:
         assert u.part is not None
         p = u.part.get("work_path")
-        if p and os.path.exists(p) and u.part.get("size") == os.path.getsize(p):
+        if _piece_ok(p, u.part.get("size")):
             return str(p)
         with _piece_lock:  # one ffmpeg at a time: keeps disk use and CPU sane
+            fresh = self.db.one("SELECT work_path, size FROM parts WHERE id=?", (u.id,))
+            if fresh and _piece_ok(fresh["work_path"], fresh["size"]):
+                u.part.update({"work_path": fresh["work_path"], "size": fresh["size"]})
+                return str(fresh["work_path"])
             path = fixers.make_part(u.row, u.part, src, self.settings, self._abort)
         size = os.path.getsize(path)
         # A different piece than a previous session was opened for -> that session is useless.
@@ -944,7 +954,7 @@ class Uploader:
             self._skip.add(u.key)
             return
         try:
-            n = fixers.plan_parts(self.db, u.row, src, action)
+            n = self._planned_parts(u.id, action) or fixers.plan_parts(self.db, u.row, src, action)
         except fixers.FixError as e:
             self._skip.add(u.key)
             self.db.event("fix_unavailable", f"{u.relpath}: {e}", level="warning", file_id=u.id)
@@ -954,6 +964,142 @@ class Uploader:
             self.db.set_status(u.id, "uploading", reason="too_big_video")
         self.db.event("video_fix", f"{u.relpath}: {'splitting into ' + str(n) + ' pieces' if action == 'split' else 're-encoding to HEVC'}",
                       file_id=u.id)
+
+    def _planned_parts(self, fid: int, action: str) -> int:
+        """Pieces already planned (by the preparer) for this video with this fix; 0 if none fit."""
+        rows = self.db.query("SELECT kind, status, part_count FROM parts WHERE file_id=?", (fid,))
+        if not rows or any(r["kind"] != action or r["status"] == "failed" for r in rows):
+            return 0
+        return int(rows[0]["part_count"]) if len(rows) == int(rows[0]["part_count"]) else 0
+
+    # ------------------------------------------------------------------ preparing big videos ahead
+    def _prepare_loop(self) -> None:
+        """Split upcoming videos over 10 GB while other files upload, so their pieces are ready when
+        it is their turn. At most `prepare_ahead_pieces` finished pieces wait on disk, inside the
+        work-folder and free-space limits; when space is short it simply waits (the upload itself
+        then makes pieces one at a time as before)."""
+        while not self._stop.is_set() and not self._abort.is_set():
+            try:
+                did = self._prepare_one()
+            except Exception:
+                log.exception("Preparing a video piece ahead failed")
+                did = False
+            if not did:
+                self.preparing = None
+                self._stop.wait(5.0)
+
+    def _prepare_one(self) -> bool:
+        if self._pause.is_set() or not fixers.ffmpeg_path():
+            return False
+        ahead = int(self.settings.get("prepare_ahead_pieces", 2))
+        ready = 0
+        for r in self.db.query("SELECT work_path, size FROM parts WHERE status='pending' AND work_path IS NOT NULL"):
+            ready += 1 if _piece_ok(r["work_path"], r["size"]) else 0
+        if ready >= ahead:
+            return False
+        nxt = self._next_piece_to_prepare()
+        if nxt is None:
+            return False
+        f, part = nxt
+        root = self._root(f["source_id"])
+        if root is None:
+            return False
+        src = str(root / f["relpath"])
+        try:
+            if os.stat(src).st_size != int(f["size"]):
+                self._prep_backoff[part["id"]] = time.monotonic() + 3600  # changed: the upload handles it
+                return False
+        except OSError:
+            return False
+        video_no, videos = self._big_video_position(f["id"])
+        self.preparing = {"name": os.path.basename(f["relpath"]), "piece": part["part_index"],
+                          "pieces": part["part_count"], "video": video_no, "videos": videos}
+        with _piece_lock:
+            cur = self.db.one("SELECT status, work_path, size FROM parts WHERE id=?", (part["id"],))
+            if not cur or cur["status"] != "pending" or _piece_ok(cur["work_path"], cur["size"]):
+                return True  # the upload got to it first
+            try:
+                path = fixers.make_part(f, part, src, self.settings, self._abort)
+            except fixers.NeedSpace:
+                self._prep_backoff[part["id"]] = time.monotonic() + 120
+                return False
+            except Cancelled:
+                return False
+            except fixers.FixError as e:
+                log.info("Could not prepare %s piece %s ahead (%s); it is made at its turn instead",
+                         f["relpath"], part["part_index"], e)
+                self._prep_backoff[part["id"]] = time.monotonic() + 1800
+                return False
+            size = os.path.getsize(path)
+            with self.db.write() as c:
+                n = c.execute("UPDATE parts SET work_path=?, size=?, session_url=NULL, session_at=NULL, "
+                              "bytes_sent=0 WHERE id=? AND status='pending'", (path, size, part["id"])).rowcount
+            if not n:
+                fixers.remove_work_file(path, self.settings)
+                return True
+        log.info("Prepared %s piece %s of %s ahead of its turn", f["relpath"], part["part_index"],
+                 part["part_count"])
+        return True
+
+    def _next_piece_to_prepare(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        now = time.monotonic()
+        conn = self._connected_sources()
+        if not conn:
+            return None
+        ids = ",".join(str(i) for i in conn)
+        fsel = ("SELECT f.*, s.volume_uuid, s.root_relpath AS src_root FROM files f JOIN sources s "
+                "ON s.id=f.source_id ")
+
+        def first_free(fid: int) -> dict[str, Any] | None:
+            for p in self.db.query("SELECT * FROM parts WHERE file_id=? AND status='pending' AND kind='split' "
+                                   "ORDER BY part_index", (fid,)):
+                if _piece_ok(p["work_path"], p["size"]) or self._prep_backoff.get(p["id"], 0) > now:
+                    continue
+                if ("part", p["id"]) in self._inflight:
+                    continue
+                return dict(p)
+            return None
+
+        # 1) videos already being uploaded piece by piece
+        for f in self.db.query(fsel + f"WHERE f.status='uploading' AND s.enabled=1 AND f.source_id IN ({ids}) "
+                               "AND EXISTS (SELECT 1 FROM parts p WHERE p.file_id=f.id AND p.kind='split' "
+                               "AND p.status='pending') ORDER BY f.id"):
+            p = first_free(f["id"])
+            if p:
+                return dict(f), p
+        # 2) the next videos over 10 GB in upload order (planned now, without changing their status)
+        if self.settings.get("big_video_action", "split") != "split":
+            return None
+        rows = self.db.query(
+            fsel + f"WHERE {planner.ACTIVE} AND f.status='needs_fix' AND f.reason='too_big_video' "
+            f"AND COALESCE(f.fix_action,'split')='split' AND s.enabled=1 AND f.source_id IN ({ids}) "
+            f"{self._scan_filter()}ORDER BY {self._order_sql()} LIMIT 20")
+        for f in rows:
+            f = dict(f)
+            if ("file", f["id"]) in self._skip or ("file", f["id"]) in self._inflight:
+                continue
+            if not self._planned_parts(f["id"], "split"):
+                root = self._root(f["source_id"])
+                if root is None:
+                    continue
+                try:
+                    fixers.plan_parts(self.db, f, str(root / f["relpath"]), "split")
+                except fixers.FixError:
+                    continue  # the upload reports it at the video's turn
+            p = first_free(f["id"])
+            if p:
+                return f, p
+        return None
+
+    def _big_video_position(self, fid: int) -> tuple[int, int]:
+        """(n, of) for 'Preparing big video n of N': among videos over 10 GB in this library."""
+        rows = self.db.query(
+            f"SELECT f.id, f.status FROM files f JOIN sources s ON s.id=f.source_id WHERE {planner.ACTIVE} AND f.media_kind='video' "
+            f"AND f.size > ? AND (f.status IN ('needs_fix','uploading','done') OR f.reason='too_big_video') "
+            f"ORDER BY (f.status='done') DESC, (f.status='uploading') DESC, {self._order_sql()}",
+            (config.MAX_VIDEO_BYTES,))
+        ids = [r["id"] for r in rows]
+        return (ids.index(fid) + 1 if fid in ids else 1), max(1, len(ids))
 
     def _too_big(self, u: Unit) -> bool:
         size = int(u.row["size"])
@@ -1613,6 +1759,7 @@ class Uploader:
             "auto": bool(self.settings.get("concurrency_auto", True)), "limit_bps": self.throttle.rate,
             "speed_bps": sp, "inflight": inflight, "pending_creates": pending, "session": dict(self.stats),
             "quota": self.quota.snapshot(), "kept_awake": self.awake.active,
+            "preparing": self.preparing,
         }
 
 
@@ -1621,6 +1768,14 @@ class _ChunkPause(Exception):
 
 
 _piece_lock = threading.Lock()
+
+
+def _piece_ok(path: Any, size: Any) -> bool:
+    """A finished piece: made by us (written under a temporary name, then renamed) and still whole."""
+    try:
+        return bool(path) and size is not None and os.path.getsize(path) == int(size)
+    except OSError:
+        return False
 
 
 def _add_flag(flags: str | None, flag: str) -> str:

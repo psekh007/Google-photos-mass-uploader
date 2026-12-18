@@ -77,13 +77,11 @@ def test_cancel_and_setting_off(db):
 def test_waits_until_ready_then_gives_up(db, monkeypatch):
     db.set_kv(appm.UPLOAD_WANTED, "1")
     monkeypatch.setattr(appm, "AUTO_RESUME_GIVE_UP", 1.5)
+    monkeypatch.setattr(appm, "AUTO_RESUME_RETRY", 0.2)
     st, calls = _state(db, FakeAuth(False, "no internet"))
     appm.schedule_auto_resume(st, delay=0.1)
     assert _wait(lambda: st.auto_resume_note == "no internet", 5)
-    # It retries every 30 s; move the next try forward and let the give-up deadline pass.
-    time.sleep(1.6)
-    st.auto_resume_at = time.time()
-    assert _wait(lambda: st.auto_resume_at is None, 5)
+    assert _wait(lambda: st.auto_resume_at is None, 10)
     assert not calls
     assert db.scalar("SELECT COUNT(*) FROM events WHERE kind='auto_resume_gave_up'") == 1
 
@@ -91,16 +89,14 @@ def test_waits_until_ready_then_gives_up(db, monkeypatch):
 def test_keeps_waiting_for_sign_in(db, monkeypatch):
     db.set_kv(appm.UPLOAD_WANTED, "1")
     monkeypatch.setattr(appm, "AUTO_RESUME_GIVE_UP", 0.5)
+    monkeypatch.setattr(appm, "AUTO_RESUME_RETRY", 0.2)
     auth = FakeAuth(False, "Sign in to Google first.", confirmed=False)
     st, calls = _state(db, auth)
     appm.schedule_auto_resume(st, delay=0.1)
     assert _wait(lambda: st.auto_resume_note == "Sign in to Google first.", 5)
-    time.sleep(0.8)
-    st.auto_resume_at = time.time()
-    time.sleep(1.0)
+    time.sleep(1.5)  # well past the give-up time, retrying all along
     assert st.auto_resume_at is not None, "gave up while waiting for the person to sign in"
     auth.ok, auth.confirmed = True, True  # the person signs in and confirms
-    st.auto_resume_at = time.time()
     assert _wait(lambda: calls, 5)
 
 

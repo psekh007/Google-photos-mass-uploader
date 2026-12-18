@@ -257,6 +257,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "date_fix": "as_is",
     "write_year_only_dates": True,
     "big_video_action": "split",  # split | reencode | skip
+    "prepare_ahead_pieces": 2,  # video pieces split ahead of their turn (0 = only at their turn)
     "reencode_quality": 60,
     "work_dir_max_gb": 40,
     "min_free_gb": 15,
@@ -278,6 +279,7 @@ SETTING_CHOICES: dict[str, tuple[str, ...]] = {
 SETTING_RANGES: dict[str, tuple[int, int]] = {
     "min_dimension": (0, 10000),
     "concurrency": (1, 12),
+    "prepare_ahead_pieces": (0, 10),
     "bandwidth_limit_mbps": (0, 10000),
     "chunk_mb": (8, 4096),
     "max_attempts": (1, 50),

@@ -572,6 +572,12 @@ async function loadLog() {
 
 
 // ------------------------------------------------------------------ upload (overview)
+// A video over 10 GB being split into pieces ahead of its turn (while other files upload).
+function prepText(up) {
+  const p = up && up.preparing;
+  if (!p) return "";
+  return `Preparing big video ${p.video} of ${p.videos} (piece ${p.piece} of ${p.pieces}) so it is ready when its turn comes.`;
+}
 const STAGE = { preparing: "preparing", fixing_date: "writing date", splitting: "making piece", reading: "uploading",
   uploading: "uploading", finalizing: "finishing", waiting: "waiting" };
 function renderUploadBig(d) {
@@ -615,7 +621,7 @@ function renderUploadControls(d) {
     let msg = up.message || "";
     if (up.phase === "daily_limit" && up.resume_at) msg += " Resumes about " + new Date(up.resume_at).toLocaleString() + ".";
     $("up-msg").textContent = [msg, `${up.concurrency} at once` + (up.auto ? " (auto)" : ""),
-      up.pending_creates ? `${hn(up.pending_creates)} waiting to be added to albums` : ""].filter(Boolean).join(" · ");
+      up.pending_creates ? `${hn(up.pending_creates)} waiting to be added to albums` : "", prepText(up)].filter(Boolean).join(" · ");
     const el = $("inflight"); clear(el);
     if (!up.inflight.length) el.append(h("div", { class: "row muted small" }, paused ? "Paused." : "Waiting for the next file…"));
     for (const f of up.inflight.slice(0, 8)) {
@@ -882,7 +888,7 @@ function simpleModel(d) {
     m.msg = pr ? `${hn(pr.uploaded_files)} of ${hn(pr.uploaded_files + pr.remaining_files)} photos and videos are safely in Google Photos (${hb(pr.uploaded_bytes)} of ${hb(pr.total_bytes)}).` : "";
     if (!["uploading", "preparing", "retrying", "waiting_scan"].includes(ph) && up.message) m.msg = up.message;
     if (ph === "daily_limit" && up.resume_at) m.msg += " It continues by itself around " + new Date(up.resume_at).toLocaleString() + ".";
-    m.hint = ph === "uploading" && left ? "About " + hdur(left) + " left at the current speed." : "";
+    m.hint = [ph === "uploading" && left ? "About " + hdur(left) + " left at the current speed." : "", prepText(up)].filter(Boolean).join(" ");
     if (job.running && job.kind === "scan") {
       // Moving while still looking: the totals grow as more photos are found.
       if (ph === "waiting_scan") m.title = "Moving your photos…";

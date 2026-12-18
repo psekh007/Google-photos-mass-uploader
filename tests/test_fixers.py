@@ -322,3 +322,56 @@ def test_big_video_skip_setting(db, fake, tmp_path, monkeypatch):
     up.join(60)
     assert up.phase == "done" and fake.items == {}
     assert db.scalar("SELECT status FROM files") == "needs_fix"
+
+
+@needs_ffmpeg
+def test_big_video_pieces_are_prepared_ahead_and_reused(db, fake, tmp_path, monkeypatch):
+    from photomover import auth as authm
+    from photomover import uploader
+    from photomover.fakeapi import sign_in_with_fake
+    from photomover.photos_api import PhotosClient
+    from photomover.quota import QuotaCounter
+    from photomover.scanner import add_source, run_pipeline
+
+    root = tmp_path / "Volumes" / "Archive" / "Photos"
+    src = make_video(root / "Videos" / "wedding.mp4", 8)
+    for i in range(3):
+        (root / "Pics" / f"p{i}.jpg").parent.mkdir(parents=True, exist_ok=True)
+        (root / "Pics" / f"p{i}.jpg").write_bytes(fixtures.make_jpeg(640, 480, (i, 1, 1), "2016:01:01 10:00:00"))
+    size = src.stat().st_size
+    monkeypatch.setattr(config, "MAX_VIDEO_BYTES", int(size * 0.6))
+    monkeypatch.setattr(fixers, "SPLIT_PLAN_BYTES", size // 3 + 1)
+    before = fixtures.snapshot_tree(root)
+    r = add_source(db, str(root))
+    run_pipeline(db, [r.source_id], keep_awake=False)
+    calls = []
+    real = fixers.make_part
+    monkeypatch.setattr(fixers, "make_part", lambda *a, **k: calls.append(a[1]["part_index"]) or real(*a, **k))
+    a = authm.AuthManager(db)
+    sign_in_with_fake(a, fake)
+    client = PhotosClient(a.token_provider(), QuotaCounter(db))
+
+    # Ahead of its turn: at most 2 pieces wait on disk, and the video itself isn't started yet.
+    up = uploader.Uploader(db, client, a, keep_awake=False)
+    up.settings = db.get_settings()
+    assert up._prepare_one() and up._prepare_one()
+    assert up.preparing and (up.preparing["video"], up.preparing["videos"]) == (1, 1)
+    assert not up._prepare_one()
+    f = db.one("SELECT * FROM files WHERE relpath='Videos/wedding.mp4'")
+    assert f["status"] == "needs_fix"
+    ready = db.query("SELECT * FROM parts WHERE file_id=? AND work_path IS NOT NULL", (f["id"],))
+    assert [p["part_index"] for p in ready] == [1, 2] and calls == [1, 2]
+
+    # A new run (as after a restart) reuses those pieces: each piece is made exactly once.
+    up = uploader.Uploader(db, client, a, keep_awake=False)
+    up.start()
+    up.join(120)
+    assert up.phase == "done", up.message
+    assert sorted(calls) == [1, 2, 3]
+    f = db.one("SELECT * FROM files WHERE relpath='Videos/wedding.mp4'")
+    assert f["status"] == "done"
+    assert sorted(i.filename for i in fake.items.values() if "wedding" in i.filename) == [
+        "wedding (part 1 of 3).mp4", "wedding (part 2 of 3).mp4", "wedding (part 3 of 3).mp4"]
+    assert not any(p.is_file() for p in config.work_dir_default().rglob("*"))
+    assert fixtures.snapshot_tree(root) == before
+    client.close()
