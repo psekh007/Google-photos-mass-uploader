@@ -300,6 +300,12 @@
       <br><span class="muted small">Temporary copies go here, on this Mac. Max size <input type="number" data-set="work_dir_max_gb" min="2" style="width:80px"> GB,
       always keep <input type="number" data-set="min_free_gb" min="1" style="width:70px"> GB free.</span></span></label>
 
+    <h2>If Photo Mover is interrupted</h2>
+    <label class="opt"><input type="checkbox" data-set="auto_resume">
+      <span><b>Continue by itself</b><br><span class="muted small">After a power cut, a restart or a crash in the middle of
+      moving photos, Photo Mover continues where it stopped the next time it starts (after a 15-second countdown you
+      can cancel). Stopping or quitting it yourself is always respected.</span></span></label>
+
     <h2>Notifications</h2>
     <label class="opt"><input type="checkbox" data-set="notify_mac"><span><b>Mac notifications</b> when the upload finishes or needs attention</span></label>
     <label class="opt"><span class="lbl">Phone (ntfy)</span><span><input type="text" data-set="ntfy_topic" placeholder="a long random topic name">

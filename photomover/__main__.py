@@ -521,12 +521,92 @@ def _open_browser(url: str) -> None:
         log.warning("Could not open the browser automatically; use the link printed in this window.")
 
 
+def _alive(url: str, timeout: float = 1.0) -> bool:
+    """Is a Photo Mover server answering at this app.url?"""
+    import urllib.parse
+
+    try:
+        port = urllib.parse.urlsplit(url).port
+        if not port:
+            return False
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+BACKGROUND_ENV = "PHOTOMOVER_BACKGROUND_CHILD"
+
+
+def _launch_background(args: argparse.Namespace) -> int:
+    """Start the server as its own background process, open the window, and return.
+
+    Closing the Terminal/Ubuntu window (or the browser) then no longer stops anything: only
+    Quit inside Photo Mover does. The server keeps the single-instance lock itself."""
+    import subprocess
+
+    uf = _url_file()
+    lock = _acquire_lock()
+    if lock is None:  # already running (or just starting): show it
+        for _ in range(150):
+            url = uf.read_text().strip() if uf.exists() else ""
+            if url and _alive(url):
+                print("Photo Mover is already running in the background. Opening its window.")
+                if not args.no_browser:
+                    _open_browser(url)
+                return 0
+            time.sleep(0.2)
+        print("Photo Mover is still starting or stopping. Wait a minute, then open it again.")
+        return 1
+    lock.close()  # the background server takes the lock itself
+    uf.unlink(missing_ok=True)
+    console = config.logs_dir() / "server-console.log"
+    cmd = [sys.executable, "-m", "photomover", "ui", "--no-browser"]
+    if args.port:
+        cmd += ["--port", str(args.port)]
+    if args.verbose:
+        cmd.append("-v")
+    env = dict(os.environ, **{BACKGROUND_ENV: "1"})
+    with console.open("ab") as out:
+        proc = subprocess.Popen(cmd, cwd=str(Path(__file__).resolve().parent.parent), env=env,
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                start_new_session=True, close_fds=True)
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            print(f"Photo Mover could not start (code {proc.returncode}).")
+            with contextlib.suppress(OSError):
+                print("".join(console.read_text(errors="replace").splitlines(keepends=True)[-15:]))
+            print(f"Details: {logsetup.log_file()}")
+            return 1
+        url = uf.read_text().strip() if uf.exists() else ""
+        if url and _alive(url):
+            break
+        time.sleep(0.2)
+    else:
+        print("Photo Mover is taking unusually long to start. Details:", logsetup.log_file())
+        return 1
+    print()
+    print("=" * 70)
+    print(f"  {config.APP_NAME} is running in the background.")
+    print("  You can close this window: photos keep moving.")
+    print("  To stop Photo Mover, click Quit inside Photo Mover.")
+    print("  To open it again, start Photo Mover again (or use this link):")
+    print(f"  {url}")
+    print("=" * 70)
+    if not args.no_browser:
+        _open_browser(url)
+    return 0
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     import uvicorn
 
     from . import db as dbm
-    from .app import clean_shutdown, create_app, startup_state
+    from .app import clean_shutdown, create_app, schedule_auto_resume, startup_state
 
+    if getattr(args, "background", False) and not os.environ.get(BACKGROUND_ENV):
+        return _launch_background(args)
     lock = _acquire_lock()
     if lock is None:
         try:
@@ -541,6 +621,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
         return 0
 
     st = startup_state()
+    st.background = bool(os.environ.get(BACKGROUND_ENV))
     timer = dbm.BackupTimer(st.db)
     timer.start()
 
@@ -568,6 +649,10 @@ def cmd_ui(args: argparse.Namespace) -> int:
     orig_handle_exit = server.handle_exit
 
     def handle_exit(sig: int, frame: Any) -> None:
+        if st.shutdown_reason == "Photo Mover was closed":  # not already set by Quit
+            st.shutdown_reason = {signal.SIGINT: "stopped with Ctrl+C",
+                                  signal.SIGTERM: "Photo Mover was closed (logout, restart or shutdown)",
+                                  }.get(sig, "Photo Mover's window was closed")
         st.stopping.set()
         orig_handle_exit(sig, frame)
         # uvicorn re-raises the signal after its own shutdown, which for SIGTERM kills the process
@@ -590,12 +675,17 @@ def cmd_ui(args: argparse.Namespace) -> int:
         print("  Open this link if your browser didn't open by itself:")
         print(f"  {url}")
         print()
-        print("  Keep this window open while Photo Mover works.")
-        print("  To quit: click 'Quit' in the app, or press Ctrl+C here.")
+        if st.background:
+            print("  Running in the background: closing windows doesn't stop it. Quit in the app stops it.")
+        else:
+            print("  Keep this window open while Photo Mover works.")
+            print("  To quit: click 'Quit' in the app, or press Ctrl+C here.")
         print(f"  Logs: {logsetup.log_file()}")
         print("=" * 70)
         if st.recovery_message:
             print("NOTE:", st.recovery_message)
+        if schedule_auto_resume(st):
+            print("  It was interrupted while moving photos: it continues by itself in a few seconds.")
         if not args.no_browser:
             _open_browser(url)
 
@@ -626,6 +716,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-scan", action="store_true", help="with --cli: only print the summary")
     p.add_argument("--report", action="store_true", help="with --cli: also write CSV + HTML reports")
     p.add_argument("--no-browser", action="store_true", help="don't open the browser")
+    p.add_argument("--background", action="store_true",
+                   help="run the app in the background (closing the window doesn't stop it)")
     p.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     p.add_argument("--no-exiftool", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-speed-test", action="store_true", help="with plan: skip the upload speed test")

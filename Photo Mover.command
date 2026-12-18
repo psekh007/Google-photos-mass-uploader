@@ -141,6 +141,19 @@ export PATH="$PATH:$TOOLS_DIR/bin:$TOOLS_DIR/Image-ExifTool-13.69"
 
 # ---------------------------------------------------------------- run
 echo
+if [ $# -eq 0 ]; then
+    # The normal start: Photo Mover runs in the background, so closing this window (or the
+    # browser) never stops an upload. Only Quit inside Photo Mover does.
+    "$UV" run --frozen --no-dev python -m photomover --background
+    status=$?
+    log "background start exited with status $status"
+    if [ $status -eq 0 ]; then
+        echo
+        echo "This window can be closed now."
+        exit 0
+    fi
+    pause_and_exit $status
+fi
 "$UV" run --frozen --no-dev python -m photomover "$@"
 status=$?
 log "photomover exited with status $status"

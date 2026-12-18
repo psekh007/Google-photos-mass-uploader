@@ -49,6 +49,13 @@ from .uploader import Uploader, progress_numbers
 
 log = logging.getLogger("photomover.app")
 
+# Set while an upload should be running: at Start, cleared when it finishes, when the user stops it
+# or quits. Still set at the next start means Photo Mover was interrupted (power cut, restart,
+# crash, window closed), so it continues by itself (setting auto_resume).
+UPLOAD_WANTED = "upload_wanted"
+AUTO_RESUME_DELAY = 15.0
+AUTO_RESUME_GIVE_UP = 15 * 60  # keep trying this long (e.g. Wi-Fi still connecting after a restart)
+
 STATIC = Path(__file__).parent / "static"
 COOKIE = "pm_token"
 
@@ -62,6 +69,12 @@ class AppState:
     unclean_previous_exit: bool = False
     port: int = 0
     shutdown_cb: Any = None
+    # Why the server is stopping (recorded with the upload run): set by Quit or by a signal.
+    shutdown_reason: str = "Photo Mover was closed"
+    background: bool = False  # running without a window/Terminal (the window may come and go)
+    auto_resume_at: float | None = None  # epoch seconds; the upload continues by itself then
+    auto_resume_note: str = ""  # why it is still waiting (e.g. no internet yet)
+    start_upload_cb: Any = None
     _summary_cache: tuple[float, dict[str, Any]] | None = None
     _sources_cache: tuple[float, list[dict[str, Any]]] | None = None
     _tools_cache: dict[str, Any] | None = None
@@ -248,6 +261,9 @@ def build_state(st: AppState) -> dict[str, Any]:
         "upload": st.uploader.snapshot() if st.uploader is not None else None,
         "pmset_pending": bool(st.db.get_kv("pmset_previous")),
         "upload_during_scan": bool(st.db.get_settings().get("upload_during_scan")),
+        "background": st.background,
+        "auto_resume_in": (max(0, round(st.auto_resume_at - time.time())) if st.auto_resume_at else None),
+        "auto_resume_note": st.auto_resume_note if st.auto_resume_at else "",
         **st.extra(),
     }
 
@@ -646,6 +662,8 @@ def create_app(st: AppState) -> FastAPI:
 
         def finished(reason: str) -> None:
             st.invalidate()
+            if reason == "finished" or reason.startswith("error"):
+                st.db.set_kv(UPLOAD_WANTED, None)
             if st.db.get_kv("pmset_previous"):
                 checklist.restore_pmset(st.db)
 
@@ -661,8 +679,12 @@ def create_app(st: AppState) -> FastAPI:
         st.uploader = Uploader(st.db, st.client(), st.auth, notify=st.notifier, account=st.auth.email,
                                on_done=finished, scan_gate=scan_gate)
         st.uploader.start()
+        st.auto_resume_at = None
+        st.db.set_kv(UPLOAD_WANTED, "1")  # until it finishes or the user stops it
         st.invalidate()
         return {"ok": True, "note": note}
+
+    st.start_upload_cb = _start_upload
 
     @app.post("/api/upload/pause")
     async def api_upload_pause() -> dict[str, Any]:
@@ -678,8 +700,17 @@ def create_app(st: AppState) -> FastAPI:
         st.uploader.resume()
         return {"ok": True}
 
+    @app.post("/api/upload/auto-cancel")
+    async def api_upload_auto_cancel() -> dict[str, Any]:
+        st.auto_resume_at = None
+        st.db.set_kv(UPLOAD_WANTED, None)
+        st.db.event("auto_resume_cancelled", "Continuing by itself was cancelled")
+        return {"ok": True}
+
     @app.post("/api/upload/stop")
     async def api_upload_stop() -> dict[str, Any]:
+        st.auto_resume_at = None
+        st.db.set_kv(UPLOAD_WANTED, None)  # the user stopped it: don't continue by itself
         if not st.uploading:
             return {"ok": True}
         await run_in_threadpool(st.uploader.stop)
@@ -772,6 +803,9 @@ def create_app(st: AppState) -> FastAPI:
 
     @app.post("/api/shutdown")
     async def api_shutdown() -> dict[str, Any]:
+        # Quit in the app is a deliberate stop: don't continue by itself next time.
+        st.shutdown_reason = "quit in Photo Mover"
+        st.db.set_kv(UPLOAD_WANTED, None)
         st.stopping.set()  # ends live-update streams so the server can close promptly
         if st.shutdown_cb:
             threading.Timer(0.3, st.shutdown_cb).start()
@@ -781,6 +815,55 @@ def create_app(st: AppState) -> FastAPI:
 
 
 # --------------------------------------------------------------------------- server runner
+
+
+def schedule_auto_resume(st: AppState, delay: float = AUTO_RESUME_DELAY) -> bool:
+    """After an interruption, continue the upload by itself once it can (with a countdown first)."""
+    if not st.db.get_settings().get("auto_resume", True) or not st.db.get_kv(UPLOAD_WANTED):
+        return False
+    st.auto_resume_at = time.time() + delay
+    st.auto_resume_note = ""
+    st.db.event("auto_resume", f"Photo Mover was interrupted while moving photos; it continues by itself in "
+                f"{int(delay)} seconds (Cancel to stop that).")
+    give_up = time.monotonic() + AUTO_RESUME_GIVE_UP
+
+    def run() -> None:
+        while not st.stopping.is_set():
+            at = st.auto_resume_at
+            if at is None:
+                return  # cancelled, or the user started it already
+            if time.time() < at:
+                time.sleep(0.5)
+                continue
+            if st.uploading:
+                st.auto_resume_at = None
+                return
+            why = ""
+            if st.jobs.running:
+                why = "waiting for the current task to finish"
+            else:
+                try:
+                    ok, why = st.auth.ready_to_upload()
+                    if ok and not st.sources():
+                        ok, why = False, "no folders added"
+                    if ok:
+                        st.auto_resume_at = None
+                        st.db.event("auto_resumed", "Continuing where it left off")
+                        st.start_upload_cb()
+                        return
+                except Exception as e:  # never let this thread die silently
+                    log.exception("Auto-resume failed")
+                    why = f"{type(e).__name__}: {e}"
+            if time.monotonic() > give_up:
+                st.auto_resume_at = None
+                st.db.event("auto_resume_gave_up", f"Could not continue by itself: {why}. Press Continue.",
+                            level="warning")
+                return
+            st.auto_resume_note = why
+            st.auto_resume_at = time.time() + 30  # try again shortly (e.g. the internet is still connecting)
+
+    threading.Thread(target=run, name="auto-resume", daemon=True).start()
+    return True
 
 
 def startup_state(db_path: Path | None = None) -> AppState:
@@ -871,9 +954,10 @@ def connection_test(st: AppState) -> dict[str, Any]:
 
 
 def clean_shutdown(st: AppState) -> None:
-    log.info("Shutting down")
+    log.info("Shutting down (%s)", st.shutdown_reason)
+    st.auto_resume_at = None
     if st.uploading:
-        st.uploader.stop(wait=45)
+        st.uploader.stop(wait=45, reason=st.shutdown_reason)
     if st.db.get_kv("pmset_previous"):
         checklist.restore_pmset(st.db)
     st.jobs.cancel()

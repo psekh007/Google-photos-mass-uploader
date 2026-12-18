@@ -52,7 +52,7 @@ async function api(path, opts = {}) {
   else if (opts.method) init.method = opts.method;
   let r;
   try { r = await fetch(path, init); }
-  catch (e) { throw new Error("Can't reach Photo Mover. Is its " + winName() + " still open?"); }
+  catch (e) { throw new Error(STATE && STATE.background ? "Can't reach Photo Mover. If it was quit, start it again." : "Can't reach Photo Mover. Is its " + winName() + " still open?"); }
   let data = null;
   try { data = await r.json(); } catch (e) { /* non-JSON */ }
   if (r.status === 403) { setConn(false, true); throw new Error(STALE_TAB); }
@@ -123,7 +123,7 @@ function setConn(ok, stale) {
   if (staleTab) ok = false;
   const ca = $("conn-alert");
   ca.classList.toggle("hidden", ok);
-  ca.textContent = ok ? "" : (staleTab ? STALE_TAB : "Lost contact with Photo Mover. Is its " + winName() + " still open? (This page reconnects by itself.)");
+  ca.textContent = ok ? "" : (staleTab ? STALE_TAB : lostMsg());
   $("f-conn").className = ok ? "on" : "warn";
   $("f-conn").textContent = ok ? "Connected" : (staleTab ? "Photo Mover was restarted – use the new tab" : "Lost connection – is the Terminal window open?");
 }
@@ -167,6 +167,10 @@ function render(d) {
   if (d.upload && d.upload.running && ["daily_limit", "waiting_network", "signed_out", "blocked", "waiting_space", "waiting_drive", "error", "waiting_google", "storage_full"].includes(d.upload.phase))
     banners.append(h("div", { class: "banner adv" + (["signed_out", "blocked", "error", "storage_full"].includes(d.upload.phase) ? " bad" : "") }, d.upload.message || d.status,
       d.upload.phase === "signed_out" ? h("div", {}, h("button", { class: "b small", onclick: () => show("setup") }, "Sign in again")) : null));
+  if (d.auto_resume_in !== null && d.auto_resume_in !== undefined)
+    banners.append(h("div", { class: "banner info adv" }, "Photo Mover was interrupted while uploading. It continues by itself" +
+      (d.auto_resume_in > 0 ? ` in ${d.auto_resume_in} s` : " as soon as it can") + (d.auto_resume_note ? ` (waiting: ${d.auto_resume_note})` : "") + ". ",
+      h("button", { class: "b small", onclick: (e) => guarded(e.target, async () => { await api("/api/upload/auto-cancel", { body: {} }); }) }, "Cancel")));
   if (d.pmset_pending && !(d.upload && d.upload.running))
     banners.append(h("div", { class: "banner" }, "The Mac's disk-sleep setting is still changed from the last upload. ",
       h("button", { class: "b small", onclick: (e) => guarded(e.target, restorePmset) }, "Put it back")));
@@ -296,7 +300,11 @@ $("btn-see-all").onclick = () => { $("cat").value = "wont_all"; show("report"); 
 $("btn-export").onclick = (e) => guarded(e.target, exportReport);
 $("btn-export2").onclick = (e) => guarded(e.target, exportReport);
 $("quit").onclick = (e) => guarded(e.target, async () => {
-  if (!confirm("Quit Photo Mover? Progress is saved and nothing is lost.")) return;
+  const moving = STATE && STATE.upload && STATE.upload.running;
+  const q = moving
+    ? "Photos are still moving to Google Photos.\n\nQuit anyway? Moving stops until you start Photo Mover again (it continues where it stopped). To keep it going, press Cancel: you can simply close this window instead."
+    : "Quit Photo Mover? Progress is saved and nothing is lost.";
+  if (!confirm(q)) return;
   if (ES) ES.close();
   await api("/api/shutdown", { body: {} });
   document.body.innerHTML = "<main><h2>Photo Mover has stopped.</h2><p>Your progress is saved. You can close this tab.</p></main>";
@@ -846,6 +854,10 @@ function setRing(pct, opts) {
 }
 
 function winName() { return STATE && STATE.platform !== "darwin" ? "Photo Mover (Ubuntu) window" : "Terminal window"; }
+function lostMsg() {
+  return STATE && STATE.background ? "Lost contact with Photo Mover. If it was quit, start it again. (This page reconnects by itself.)"
+    : "Lost contact with Photo Mover. Is its " + winName() + " still open? (This page reconnects by itself.)";
+}
 function simpleModel(d) {
   const a = d.account || {}, s = d.summary, job = d.job, up = d.upload, pr = d.progress, v = d.verify;
   const running = !!(up && up.running);
@@ -885,6 +897,15 @@ function simpleModel(d) {
     }
     if (paused) m.acts.push(["resume", "Resume"]); else if (ph !== "stopping") m.acts.push(["pause", "Pause", true]);
     if (ph !== "stopping") m.acts.push(["upstop", "Stop", true]);
+    return m;
+  }
+  if (d.auto_resume_in !== null && d.auto_resume_in !== undefined) {
+    m.step = 3; m.ring = pr ? pr.percent / 100 : 0; m.ringOpts = { busy: true, sub: "of the data" };
+    m.title = "Continuing where it left off…";
+    m.msg = "Photo Mover was interrupted while moving your photos (for example by a power cut or a restart). " +
+      (d.auto_resume_in > 0 ? `It continues by itself in ${d.auto_resume_in} seconds.` : "It continues by itself as soon as it can.");
+    if (d.auto_resume_note) m.hint = "Waiting: " + d.auto_resume_note + " (trying again every 30 seconds)";
+    m.acts.push(["upload", "Continue now"], ["autocancel", "Not now", true]);
     return m;
   }
   if (job.running) {
@@ -1081,7 +1102,9 @@ function renderSimple(d) {
     allDone ? "done" : (m.step === 3 ? "now" : "")));
   swapKids(stepsEl, st);
 
-  $("s-foot").textContent = d.platform === "darwin"
+  $("s-foot").textContent = d.background
+    ? "You can close this window at any time: Photo Mover keeps working in the background, and your progress is always saved. To stop it completely, click Quit (top right)."
+    : d.platform === "darwin"
     ? "Keep this Mac plugged in and the Terminal window open while photos are moving. You can close this browser tab at any time — your progress is always saved."
     : "Keep this computer on and the Photo Mover window (Terminal/Ubuntu) open while photos are moving. You can close this browser tab at any time — your progress is always saved.";
   // stats
@@ -1158,6 +1181,7 @@ const SIMPLE_ACTS = {
   },
   stopjob: async () => { await api("/api/cancel", { body: {} }); toast("Stopping safely… progress is saved."); },
   upload: startUpload,
+  autocancel: async () => { await api("/api/upload/auto-cancel", { body: {} }); },
   pause: async () => { await api("/api/upload/pause", { body: {} }); },
   resume: async () => { await api("/api/upload/resume", { body: {} }); },
   upstop: async () => {

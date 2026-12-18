@@ -233,6 +233,9 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "work_dir": "",  # empty = default ~/PhotoMover/work
     # Start uploading files the scan has finished with while it keeps going (off = scan first).
     "upload_during_scan": False,
+    # After Photo Mover was interrupted mid-upload (power cut, restart, crash), continue by itself
+    # the next time it starts (after a short countdown that can be cancelled).
+    "auto_resume": True,
     # albums & order
     "album_mode": "folders",  # folders | flat
     "upload_order": "small_first",  # small_first (photos small->large, then videos) | by_folder

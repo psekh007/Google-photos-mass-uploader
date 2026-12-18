@@ -131,6 +131,7 @@ class Uploader:
         self.account = account
         self.on_done = on_done
         self.stop_reason: str | None = None
+        self._stop_why = "stopped by user"
         self.quota = client.quota if isinstance(client.quota, QuotaCounter) else QuotaCounter(db)
         self.settings = db.get_settings()
         self.throttle = Throttle(0)
@@ -201,10 +202,11 @@ class Uploader:
         if self.running:
             self.db.event("resumed", "Upload resumed")
 
-    def stop(self, wait: float | None = None) -> None:
+    def stop(self, wait: float | None = None, reason: str = "stopped by user") -> None:
         if not self.running:
             return
-        self.db.event("stopping", "Stop requested: saving progress")
+        self._stop_why = reason
+        self.db.event("stopping", f"Stop requested ({reason}): saving progress")
         self._stop.set()
         self._abort.set()
         self._chunk_pause.set()
@@ -321,7 +323,7 @@ class Uploader:
             if self._stop.is_set():
                 self._set_phase("stopping", "Stopping: saving progress")
                 self._flush_creates(force=True, final=True)
-                return "stopped by user"
+                return self._stop_why
             self._sample_speed()
             self._update_rate()
             self._maybe_flush_creates()
