@@ -21,8 +21,9 @@ jobs:
 
       - name: Build Photo Mover.app
         run: |
-          python3 -m pip install --quiet pillow
-          python3 macapp/build_app.py
+          python3 -m venv "$RUNNER_TEMP/bv"
+          "$RUNNER_TEMP/bv/bin/pip" install --quiet pillow
+          "$RUNNER_TEMP/bv/bin/python" macapp/build_app.py
 
       - name: Install it like a user would (unzip into Applications)
         run: |
