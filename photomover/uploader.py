@@ -149,6 +149,7 @@ class Uploader:
         self._skip: set[tuple[str, int]] = set()
         self._create_fail_streak = 0
         self._create_rate_wait = 0.0
+        self._create_rate_since = 0.0  # when the current run of "too many requests" on creates began
         self._outage: list[tuple[float, Any]] = []
         self._outage_wait = 0.0
         self._datefix_retried: set[Any] = set()
@@ -1485,6 +1486,11 @@ class Uploader:
             self._create_error(e)
             return False
         self._create_fail_streak = 0
+        if self._create_rate_since:
+            self.db.event("google_limit_over", "Google accepts new photos again after "
+                          f"{int((time.monotonic() - self._create_rate_since) // 60)} min of limits")
+        self._create_rate_wait = 0.0
+        self._create_rate_since = 0.0
         done_entries = []
         storage_full = False
         unconfirmed: list[Unit] = []
@@ -1599,11 +1605,25 @@ class Uploader:
         elif isinstance(e, ApiError):
             if e.kind == "rate":
                 # Google: wait at least 30 s after a 429. Ordinary slowdown, not a failure.
-                self._create_rate_wait = min(600.0, max(30.0, e.retry_after or 0, self._create_rate_wait * 2))
-                log.info("Album-adds rate-limited by Google; waiting %ds", self._create_rate_wait)
-                self._create_sleep(self._create_rate_wait)
+                wait = min(CREATE_RATE_MAX, max(CREATE_RATE_MIN, e.retry_after or 0, self._create_rate_wait * 2))
+                self._create_rate_wait = wait
+                if not self._create_rate_since:
+                    self._create_rate_since = time.monotonic()
+                # Everything Google said, so a long limit can be understood from the log.
+                log.warning("Google is limiting new items (HTTP %s, %s: %s); next try in %ds",
+                            e.status, e.detail or "no details", e.args[0][:300], wait)
+                if wait >= CREATE_RATE_SHOW:
+                    # Persistent: say so on screen, and stop sending more bytes meanwhile (their upload
+                    # tokens would only age). Items already uploaded stay queued and are added later.
+                    at = dt.datetime.now().astimezone() + dt.timedelta(seconds=wait)
+                    mins = int((time.monotonic() - self._create_rate_since) // 60)
+                    self._wait("google", wait, "Google is limiting how fast new photos can be added "
+                               f"(for {mins} min so far). Nothing is lost; next try at {at:%H:%M}.",
+                               resume_at=at.isoformat())
+                self._create_sleep(wait)
                 return
             self._create_rate_wait = 0.0
+            self._create_rate_since = 0.0
             if e.kind == "storage":
                 self._wait("storage", 1800, "Google storage for this account is full. Free up space or add "
                            "storage, then press Resume.")
@@ -1768,6 +1788,9 @@ class _ChunkPause(Exception):
 
 
 _piece_lock = threading.Lock()
+# "Too many requests" when adding items: wait 30 s, doubling to at most 10 min (Google asks for
+# at least 30 s). From 2 min on, the wait is shown on screen and no more bytes are sent meanwhile.
+CREATE_RATE_MIN, CREATE_RATE_MAX, CREATE_RATE_SHOW = 30.0, 600.0, 120.0
 
 
 def _piece_ok(path: Any, size: Any) -> bool:

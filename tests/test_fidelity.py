@@ -231,3 +231,30 @@ def test_client_file_without_secret_explains_what_to_do():
     with pytest.raises(AuthError) as ei:
         parse_client_config(_json.dumps({"installed": {"client_id": "1-x.apps.googleusercontent.com"}}))
     assert "only once" in str(ei.value) and "NEW" in str(ei.value)
+
+
+def test_long_album_add_limit_is_shown_and_logged(db, fake, tmp_path, monkeypatch, caplog):
+    """Overnight Windows test: three hours of 429s on batchCreate only showed up in the log.
+    Now the reason is logged in full and the wait is shown on screen with the next try time."""
+    import logging
+
+    monkeypatch.setattr(uploader.Uploader, "_create_sleep", lambda self, s: None)
+    monkeypatch.setattr(uploader, "CREATE_RATE_SHOW", 60.0)
+    phases = []
+    real_wait = uploader.Uploader._wait
+
+    def spy(self, kind, recheck_s, message, resume_at=None):
+        phases.append((kind, message, resume_at))
+        return real_wait(self, kind, 0.05, message, resume_at)
+
+    monkeypatch.setattr(uploader.Uploader, "_wait", spy)
+    a, c, _ = _setup(db, fake, tmp_path, per=2)
+    fake.inject("batchCreate", "429bare", "429bare", "429bare")
+    with caplog.at_level(logging.WARNING, logger="photomover.uploader"):
+        still, *_ = _run(db, c, a)
+    assert not still and _counts(db).get("done") == 2
+    shown = [p for p in phases if p[0] == "google"]
+    assert shown and "limiting how fast new photos can be added" in shown[0][1] and shown[0][2]
+    assert "next try at" in shown[0][1]
+    assert any("Google is limiting new items (HTTP 429" in r.getMessage() for r in caplog.records)
+    assert db.scalar("SELECT COUNT(*) FROM events WHERE kind='google_limit_over'") == 1

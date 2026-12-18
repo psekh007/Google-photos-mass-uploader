@@ -214,16 +214,18 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     return 0 if r.ok else 1
 
 
-def cmd_diagnostics(_: argparse.Namespace) -> int:
+def cmd_diagnostics(args: argparse.Namespace) -> int:
     from . import doctor
     from .db import open_or_recover
 
     db, _msg = open_or_recover()
-    p = doctor.diagnostics_bundle(db)
+    names = bool(getattr(args, "with_names", False))
+    p = doctor.diagnostics_bundle(db, include_names=names)
     db.close()
     print("Diagnostics bundle:", p)
-    print("You can send this file to whoever is helping you. It contains logs and file paths, "
-          "but no passwords, tokens or photo contents.")
+    print("You can send this file to whoever is helping you. It contains logs, but no passwords, "
+          "tokens or photo contents" + (", and file names are included." if names else
+                                       "; file and folder names are replaced by codes."))
     return 0
 
 
@@ -763,6 +765,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     p.add_argument("--no-exiftool", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-speed-test", action="store_true", help="with plan: skip the upload speed test")
+    p.add_argument("--with-names", action="store_true",
+                   help="with diagnostics: keep file and folder names (hidden by default)")
     p.add_argument("-v", "--verbose", action="store_true")
     p.add_argument("--version", action="version", version=f"{config.APP_NAME} {config.APP_VERSION}")
     p.add_argument("command", nargs="?", default=None,

@@ -156,8 +156,11 @@ your original too. On the "All done" screen Photo Mover says how many were alrea
 | Red "Not finished" banner after the upload | *Retry these*, then *Continue upload*, then *Verify* again. The report's "Upload failed" category lists each file and the reason. |
 
 Inside the app, **Help & diagnostics** has the same checks, the self-test, the log viewer and a
-*Create diagnostics file* button. The diagnostics file contains logs, settings and file paths only,
-never passwords, tokens or photo contents.
+*Create diagnostics file* button. The diagnostics file contains logs and settings only, never
+passwords, tokens or photo contents. File, folder and album names are replaced by codes such as
+`<file:3fa9c2d1.jpg>`, so it is safe to send. Each code stays the same throughout one file, so a
+support person can still follow a single photo through the log. If the helper really needs the
+names, run `./Photo\ Mover.command diagnostics --with-names`.
 
 Logs: `~/PhotoMover/logs/photomover.log` (and `launcher.log` for the first-run setup).
 

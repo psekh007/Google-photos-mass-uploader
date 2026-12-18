@@ -527,8 +527,9 @@ def _selftest_upload(db: Any, base: Path) -> tuple[bool, list[str]]:
 # --------------------------------------------------------------------------- diagnostics bundle
 
 
-def diagnostics_bundle(db: Any | None = None) -> Path:
-    """Zip of logs + checks + ledger statistics. Contains paths but never tokens or file contents."""
+def diagnostics_bundle(db: Any | None = None, include_names: bool = False) -> Path:
+    """Zip of logs + checks + ledger statistics. Never tokens or file contents. File, folder and
+    album names are replaced by codes unless include_names (see privacy.py)."""
     config.diagnostics_dir().mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     dest = config.diagnostics_dir() / f"photomover-diagnostics-{stamp}.zip"
@@ -554,12 +555,28 @@ def diagnostics_bundle(db: Any | None = None) -> Path:
                 "SELECT status, reason, COUNT(*) n FROM files GROUP BY status, reason")]
         except Exception as e:
             info["summary_error"] = repr(e)
+    def keep(t: str) -> str:
+        return t
+
+    hide: Any = keep
+    if db is not None and not include_names:
+        try:
+            from .privacy import NameRedactor
+
+            hide = NameRedactor(db).redact
+        except Exception as e:  # never send names because hiding them failed
+            log.warning("Could not prepare name hiding (%s); leaving the log out", e)
+            hide = None
+    info["names_hidden"] = not include_names
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("info.json", json.dumps(info, indent=2, default=str))
-        z.writestr("checks.txt", format_checks(checks))
+        info_text = json.dumps(info, indent=2, default=str)
+        z.writestr("info.json", hide(info_text) if hide else "{}")
+        z.writestr("checks.txt", hide(format_checks(checks)) if hide else format_checks(checks))
         for p in sorted(config.logs_dir().glob("photomover.log*")):
+            if hide is None:
+                break
             try:
-                z.writestr(f"logs/{p.name}", logsetup.redact(p.read_text("utf-8", "replace")))
+                z.writestr(f"logs/{p.name}", hide(logsetup.redact(p.read_text("utf-8", "replace"))))
             except OSError:
                 pass
     log.info("Diagnostics bundle written to %s", dest)

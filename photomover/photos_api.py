@@ -32,11 +32,12 @@ class ApiError(Exception):
     permission | not_enabled | cancelled | source"""
 
     def __init__(self, kind: str, message: str, status: int | None = None,
-                 retry_after: float | None = None) -> None:
+                 retry_after: float | None = None, detail: str = "") -> None:
         super().__init__(message)
         self.kind = kind
         self.status = status
         self.retry_after = retry_after
+        self.detail = detail  # Google's status and reasons (e.g. "RESOURCE_EXHAUSTED RATE_LIMIT_EXCEEDED ...")
 
     @property
     def retryable(self) -> bool:
@@ -100,7 +101,7 @@ def classify_response(resp: httpx.Response) -> ApiError:
     if code == 429 or "resource_exhausted" in low or "ratelimitexceeded" in low or (
             "quota" in low and code in (403, 429)):
         daily = any(k in low for k in ("per day", "perday", "daily", "per-day"))
-        return ApiError("quota" if daily else "rate", msg or "Too many requests", code, retry_after)
+        return ApiError("quota" if daily else "rate", msg or "Too many requests", code, retry_after, status)
     if code == 403:
         if any(k in low for k in ("accessnotconfigured", "service_disabled", "has not been used",
                                   "is disabled", "api has not been")):

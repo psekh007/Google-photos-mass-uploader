@@ -81,7 +81,7 @@ secrets, personal email addresses, the OAuth client JSON, tokens, ledgers or log
 
 *Last updated: 2026-12-18, commit after 029083b.*
 
-**Works and is tested.** About 330 automated tests, plus Playwright end-to-end runs of the UI
+**Works and is tested.** 475 automated tests (all passing), plus Playwright end-to-end runs of the UI
 against the fake Google.
 
 - Scanning a drive: fast listing, then a deep pass with dates, dimensions and fingerprints.
@@ -365,6 +365,30 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 9. Optional: a menu-bar status item for the Mac app.
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-18, overnight test results and fixes (build session).** Tester on c733b13:
+  - 3,618 files (104.6 GB) done, 0 failed.
+  - Both videos over 10 GB were split and uploaded.
+  - Network blips recovered by themselves.
+  - **Blocker:** from 02:08 to 05:06, every batchCreate returned 429 ("rate"), backing off up
+    to 600 s, with no progress and nothing shown on screen.
+  - WSL itself was then updated by Windows Update, which killed the VM. That was logged
+    cleanly; it is WSL-only, so no code fix.
+
+  Fixes in this commit:
+  - (a) ApiError now carries `detail` (Google's status + reasons), and every 429 on create is
+    logged at WARNING with HTTP status, detail and message.
+  - (b) From `CREATE_RATE_SHOW` (2 min) on, the wait is shown on screen as `waiting_google`
+    with the next try time. The uploader also stops sending more bytes meanwhile, so tokens
+    don't pile up.
+  - (c) A `google_limit_over` event is logged when creates work again.
+  - (d) The diagnostics zip hides file, folder and album names by default (`privacy.py`,
+    salted codes; `diagnostics --with-names` to keep them).
+
+  **Open question:** what Google's 429 actually was. Ask the tester for the new log line
+  "Google is limiting new items (HTTP 429, ...)" the next time it happens. If it turns out
+  to be a daily per-user limit with a known reset, treat it like `daily_limit`. Creating items
+  without an album would not help: the 429 was on batchCreate itself.
 
 - **2026-12-18, later (build session).** Mac CI green on 9e4d056 and 029083b. The tester
   installed c733b13:
