@@ -376,6 +376,13 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-18 late night, cont. Part B real upload PASSED on the real Mac.** Sign-in survived a
+  reinstall (Keychain token kept; no prompt seen). /Users/Shared test folder: 23 files listed
+  and analysed in 2 s, 3 albums created, 23 files (5.5 MB) uploaded in 11 s, 0 failed. Fix
+  (d4dece5): the "Added <folder>" message now ends with a period before the note. Still to
+  check: photos in Google Photos (dates, MOVs play), close window, Quit, reopen. The Mac tester
+  session is reachable with send_message to session_01KbgW9rE2KN4bZL3z7SXrUb (by id, not name).
+
 - **2026-12-18 late night, cont. First-launch retest PASSED on the real Mac (ceaefd3).** Box
   appeared on the first launch after Open Anyway, moved to Applications, window up ~9 s later;
   app-launch.log showed every step; no quarantine on the copy. Wording fixes (c5460ff): the window
