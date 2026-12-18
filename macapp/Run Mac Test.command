@@ -82,4 +82,5 @@ echo
 echo "  Everything else the test made has been removed."
 echo "=============================================================="
 open -R "$HOME/Desktop/$NAME.zip" >/dev/null 2>&1
-read -r -p "Press Return to close this window. " _
+read -r -p "Press Return to close this window. " _ || true
+exit 0
