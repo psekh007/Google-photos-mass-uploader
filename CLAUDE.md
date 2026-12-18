@@ -379,10 +379,12 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
     not permitted" on GitHub's VM). Fixed in 577afa8: fallback formats and locations, and a
     warn (not fail) if disk images are impossible.
   - The owner will now test on their partner's Mac over Chrome Remote Desktop (unattended
-    access). Checklist: `MAC-REMOTE-TEST.md`. Its download links point to a GitHub release
-    tagged `mac-test` that is **not created yet**: create it from CI's artifacts (or
-    `build_app.py`) once the kit passes, or tell the owner to take the zips from the Actions
-    run's artifacts.
+    access). Checklist: `MAC-REMOTE-TEST.md`. Its download links point to `downloads/*.zip`
+    in the repo (this session may not create GitHub releases). **After changing the app,
+    rebuild (`uv run python macapp/build_app.py`) and copy both zips from dist/ into
+    downloads/**, or the owner tests an old build.
+  - CI on 52daa3a: the kit PASSED all steps on GitHub's Mac (pretend drive included). The
+    step itself failed only on the final "Press Return" at EOF; fixed in ca36018.
 
 - **2026-12-18 evening (finishing session).** The owner wants to finish and has no real Mac.
   - Fix: items already with Google (`uploaded_bytes`, or split files whose pieces are all

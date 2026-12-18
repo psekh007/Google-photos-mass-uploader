@@ -5,8 +5,8 @@ the kit can only pretend: the real download, Open Anyway, your Google account an
 of photos. Allow about 1 hour in total.
 
 Download links (open them in the Mac's browser):
-- Test kit: https://github.com/psekh007/Google-photos-mass-uploader/releases/download/mac-test/Photo-Mover-Mac-test-kit.zip
-- The app the client gets: https://github.com/psekh007/Google-photos-mass-uploader/releases/download/mac-test/Photo-Mover-mac.zip
+- Test kit: https://github.com/psekh007/Google-photos-mass-uploader/raw/main/downloads/Photo-Mover-Mac-test-kit.zip
+- The app the client gets: https://github.com/psekh007/Google-photos-mass-uploader/raw/main/downloads/Photo-Mover-mac.zip
 
 ## Part A: automatic test (about 15 minutes)
 
