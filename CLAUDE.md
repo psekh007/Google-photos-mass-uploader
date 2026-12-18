@@ -79,9 +79,9 @@ secrets, personal email addresses, the OAuth client JSON, tokens, ledgers or log
 
 ## 4. Current status (update this section every session)
 
-*Last updated: 2026-12-18, commit after 029083b.*
+*Last updated: 2026-12-18 evening (finishing session).*
 
-**Works and is tested.** 478 automated tests (all passing), plus Playwright end-to-end runs of the UI
+**Works and is tested.** About 485 automated tests (all passing), plus Playwright end-to-end runs of the UI
 against the fake Google.
 
 - Scanning a drive: fast listing, then a deep pass with dates, dimensions and fingerprints.
@@ -130,8 +130,11 @@ and auto-resume were confirmed on 13b336e.
 - a real USB drive
 - sleep and restart during a long upload
 
-GitHub's Mac is headless and scripted, so it can't cover these. The owner plans a 1–2 hour
-session on a real or rented Mac.
+GitHub's Mac is headless and scripted, so it can't cover these. **The owner has no access to a
+real Mac.** Plan instead: the first run happens on the client's MacBook with the owner on a
+screen-share call. Follow INSTALL-MAC.md, do a small test (one folder) first, check it in Google
+Photos, then add the whole drive. This is low-risk: the source drive is only ever read, and
+nothing is ever deleted from Google.
 
 ## 5. Map of the code
 
@@ -342,8 +345,8 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 9. Roadmap (in rough priority order; update as you go)
 
-1. **Human test on a real Mac** (owner arranging). Covers the gaps listed in section 4. Fix
-   whatever it finds.
+1. **First real-Mac run = the client's first run** (owner on a screen-share call; see section 4).
+   Fix whatever it finds from the diagnostics zip (detailed view → Help & diagnostics → Create diagnostics file; names hidden by default).
 2. **Tester to verify** (tester is on c733b13):
    - WSL keep-alive: Ubuntu stays running (done, works). Still to check: the helper exits
      after Quit.
@@ -367,6 +370,22 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 9. Optional: a menu-bar status item for the Mac app.
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-18 evening (finishing session).** The owner wants to finish and has no real Mac.
+  - Fix: items already with Google (`uploaded_bytes`, or split files whose pieces are all
+    uploaded) no longer make the upload wait for an unplugged drive.
+    `_only_disconnected_left()` ignores them. When only paced big items remain, it shows
+    `pacing` with "Reconnect the drive so the remaining files can be uploaded too". Test:
+    `test_items_already_with_google_do_not_need_the_drive`.
+  - Mac CI with `full_tests` failed once because exiftool couldn't be downloaded from GitHub's
+    runner. Both mirrors were flaky; SourceForge works and the checksum matches from here.
+    `install_tools.sh` curl now retries 3× (`--retry-all-errors`). The app works without
+    exiftool and retries on the next start. CPAN lags at 13.68, and GitHub archives aren't
+    reachable from the build container, so there's no third mirror yet.
+  - INSTALL-MAC.md got "How long it takes": weeks for big libraries (10,000 requests/day;
+    large videos go in slowly; Google pauses), keep the lid open, and what the screens say.
+  - Remaining before/at hand-over: the client's first run (see section 4). The tester still
+    has parts 3 and 8 blocked on Google and will update to the latest commit afterwards.
 
 - **2026-12-18 ~17:00 (build session). Honest estimate for large videos.** Tester at 16:40:
   parts 3 and 8 still blocked, 3.5 h since the 13:06 clear. Since the first 429 at 02:08,

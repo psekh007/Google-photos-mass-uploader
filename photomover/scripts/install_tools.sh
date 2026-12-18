@@ -49,7 +49,7 @@ fetch() {
     for url in "$@"; do
         rm -f "$dest"
         # Give up on a stalled transfer (under 20 KB/s for 30 s) instead of holding up the app.
-        if curl -fsSL --retry 1 --retry-max-time 60 --connect-timeout 15 --speed-limit 20000 --speed-time 30 \
+        if curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --retry-max-time 120 --connect-timeout 15 --speed-limit 20000 --speed-time 30 \
                 --max-time 900 -o "$dest" "$url" >> "$LOG_FILE" 2>&1; then
             got="$(sha256_of "$dest")"
             if [ "$got" = "$want" ]; then

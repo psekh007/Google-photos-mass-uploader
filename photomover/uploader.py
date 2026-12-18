@@ -373,6 +373,12 @@ class Uploader:
                         time.sleep(1.0)
                         continue
                     if self._only_disconnected_left():
+                        if self._big_gated():  # keep adding what's already uploaded meanwhile
+                            self._set_phase("pacing", "Adding the large videos that are already uploaded to "
+                                            "Google Photos, a little at a time. Reconnect the drive so the "
+                                            "remaining files can be uploaded too.")
+                            time.sleep(1.0)
+                            continue
                         self._wait("drive", 10, "Waiting for the drive to be reconnected")
                         continue
                     if self._not_before:
@@ -660,8 +666,13 @@ class Uploader:
     def _only_disconnected_left(self) -> bool:
         conn = set(self._connected_sources())
         todo = planner.todo_where(self.settings, include_failed=False)
+        # Items whose bytes are already with Google (only the "add to library" step is left) don't
+        # need the drive: the upload carries on with them while it is unplugged.
         for r in self.db.query(f"SELECT DISTINCT f.source_id FROM files f JOIN sources s ON s.id=f.source_id "
-                               f"WHERE {planner.ACTIVE} AND {todo}"):
+                               f"WHERE {planner.ACTIVE} AND {todo} AND f.status <> 'uploaded_bytes' "
+                               "AND NOT (EXISTS (SELECT 1 FROM parts p WHERE p.file_id=f.id) AND NOT EXISTS "
+                               "(SELECT 1 FROM parts p WHERE p.file_id=f.id "
+                               "AND p.status IN ('pending','uploading','failed')))"):
             if r["source_id"] not in conn:
                 return True
         return False

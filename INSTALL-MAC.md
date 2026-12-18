@@ -35,3 +35,24 @@ avoids this message altogether.
 * **First time it reads the drive**, macOS asks whether Photo Mover may access files on a removable
   volume: click **Allow**.
 * **Google sign-in** opens in your web browser once; then come back to the Photo Mover window.
+
+## How long it takes (please read)
+
+A big library takes **weeks, not hours**. This is normal, and Photo Mover handles it by itself.
+
+* **Google allows about 10,000 requests a day.** Every photo needs at least one request, so a
+  library of 300,000 photos needs roughly a month. When the day's limit is used up, Photo Mover
+  says *"Taking a break (Google's daily limit)"* and continues by itself after midnight
+  (Pacific time).
+* **Very large videos (1 GB and up) go in slowly.** Google only lets in a limited amount of
+  them per day. Sometimes it pauses them for a few hours. Photo Mover then shows
+  *"Still working — waiting for Google"* and keeps checking. **Nothing is wrong with the Mac,
+  the internet or your files**, and nothing is lost.
+* Photos and small videos go first; the largest videos come last.
+* The main screen shows **about how long is left and the expected finish date**. It
+  includes these Google limits.
+
+**What helps:** keep the Mac on its charger, connected to the internet, with the photo drive
+plugged in, and **keep the lid open** (closing the lid puts a MacBook to sleep). Closing the
+Photo Mover window is fine. If it was
+interrupted, it carries on where it stopped.

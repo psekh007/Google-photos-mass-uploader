@@ -357,3 +357,13 @@ def test_restart_during_a_google_limit_does_not_halve_the_pace_again(db, fake, t
     up._create_error(ApiError("rate", "Quota exceeded for quota 'concurrent write request'.",
                               429, None, "RESOURCE_EXHAUSTED"))
     assert uploader.BigVideoPace(db).rate_gb() == 8.0
+
+
+def test_items_already_with_google_do_not_need_the_drive(db, fake, tmp_path, monkeypatch):
+    a, c, _ = _setup(db, fake, tmp_path, per=2)
+    up = uploader.Uploader(db, c, a, keep_awake=False)
+    monkeypatch.setattr(up, "_connected_sources", lambda: [])  # the drive is unplugged
+    assert up._only_disconnected_left()  # files still to upload: they need the drive
+    with db.write() as w:
+        w.execute("UPDATE files SET status='uploaded_bytes'")  # bytes with Google, only the add is left
+    assert not up._only_disconnected_left()
