@@ -149,6 +149,9 @@ macapp/PhotoMover     The .app's executable (bash). When started from AppTranslo
                       /Volumes it offers "Move to Applications" (ditto, clears quarantine,
                       reopens; ~/Applications if /Applications isn't writable; same version
                       already there → just opens it). Then runs the launcher with --app-window.
+                      All code is inside main() (called on the last line) so bash reads the
+                      whole file first. Steps go to ~/PhotoMover/logs/app-launch.log (the
+                      launcher's own output stays in app-start.log).
 macapp/build_app.py   Builds dist/Photo-Mover-mac.zip: the .app with the project inside
                       Contents/Resources/app, an icon drawn with Pillow, Info.plist
                       (LSUIElement), and READ ME FIRST.txt (from INSTALL-MAC.md).
@@ -372,6 +375,19 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 9. Optional: a menu-bar status item for the Mac app.
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-18 late night (finishing session). Silent first launch fixed (ceaefd3).**
+  - Mac tester on 7eb5766: the first launch after Open Anyway quit after ~9 s with exit 127
+    (launchd 32512), with no box and no log. The second launch worked (box, move, window in ~33 s).
+  - Likely cause: bash reads scripts incrementally while macOS swaps the translocated copy.
+    `macapp/PhotoMover` now: wraps everything in `main()`; retries up to 8 s until its own
+    files are readable (else a plain dialog); logs every step and osascript stderr to
+    `logs/app-launch.log`; if the "Move to Applications" box fails twice, it moves and opens
+    anyway with a notification (an empty answer counts as a failure, not as "Not now").
+  - Simulated on Linux with stub osascript/ditto/open: failed box, "Not now", same version
+    already there, unreadable files. All behaved as intended.
+  - Retest on the real Mac: delete /Applications/Photo Mover.app, download fresh, open from
+    Downloads, Open Anyway. The box should appear the first time; send app-launch.log.
 
 - **2026-12-18 night (finishing session). Real-Mac findings (borrowed Mac, macOS 26.6.2,
   Apple Silicon).**
