@@ -574,9 +574,12 @@ async function loadLog() {
 // ------------------------------------------------------------------ upload (overview)
 // A video over 10 GB being split into pieces ahead of its turn (while other files upload).
 function prepText(up) {
+  const out = [];
   const p = up && up.preparing;
-  if (!p) return "";
-  return `Preparing big video ${p.video} of ${p.videos} (piece ${p.piece} of ${p.pieces}) so it is ready when its turn comes.`;
+  if (p) out.push(`Preparing big video ${p.video} of ${p.videos} (piece ${p.piece} of ${p.pieces}) so it is ready when its turn comes.`);
+  const q = up && up.pacing;
+  if (q) out.push(`Google accepts about ${Math.round(q.rate_gb_per_hour)} GB of large videos per hour, so they are added gradually: ${hb(q.waiting_bytes)} waiting, about ${hdur(q.eta_s)}.`);
+  return out.join(" ");
 }
 const STAGE = { preparing: "preparing", fixing_date: "writing date", splitting: "making piece", reading: "uploading",
   uploading: "uploading", finalizing: "finishing", waiting: "waiting" };
@@ -882,7 +885,7 @@ function simpleModel(d) {
     m.title = paused ? "Paused" : ({ preparing: "Getting ready…", stopping: "Stopping safely…",
       daily_limit: "Taking a break (Google\u2019s daily limit)", waiting_network: "Waiting for the internet",
       waiting_drive: "Waiting for the drive", waiting_space: "This Mac's disk is full",
-      waiting_google: "Google is busy — waiting", waiting_scan: "Waiting for the scan to find more", storage_full: "Google storage is full",
+      waiting_google: "Google is busy — waiting", pacing: "Adding the large videos…", waiting_scan: "Waiting for the scan to find more", storage_full: "Google storage is full",
       signed_out: "Please sign in again", blocked: "Needs your attention", error: "Needs your attention" }[ph] || "Moving your photos…");
     // The ring counts bytes (big videos dominate), the sentence counts files: say both plainly.
     m.msg = pr ? `${hn(pr.uploaded_files)} of ${hn(pr.uploaded_files + pr.remaining_files)} photos and videos are safely in Google Photos (${hb(pr.uploaded_bytes)} of ${hb(pr.total_bytes)}).` : "";

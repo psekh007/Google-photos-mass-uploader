@@ -212,7 +212,7 @@ UPLOAD_PILL = {"preparing": "Preparing upload", "uploading": "Uploading", "pausi
                "waiting_network": "Waiting for network", "signed_out": "Sign in again", "blocked": "Needs attention",
                "waiting_space": "Waiting for disk space", "retrying": "Uploading", "stopping": "Stopping",
                "error": "Needs attention", "waiting_google": "Google having problems",
-               "waiting_scan": "Waiting for the scan",
+               "waiting_scan": "Waiting for the scan", "pacing": "Adding large videos",
                "storage_full": "Google storage full"}
 
 

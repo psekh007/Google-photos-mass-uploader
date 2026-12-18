@@ -260,14 +260,16 @@ def test_long_album_add_limit_is_shown_and_logged(db, fake, tmp_path, monkeypatc
     assert db.scalar("SELECT COUNT(*) FROM events WHERE kind='google_limit_over'") == 1
 
 
-def test_big_videos_are_added_one_per_request_with_a_gap(db, fake, tmp_path, monkeypatch):
-    """Windows test: one batchCreate with 5 large videos (~25 GB) set off Google's per-user
-    'concurrent write request' limit for hours. Big items now go one per request, spaced out."""
-    sleeps = []
-    monkeypatch.setattr(uploader.Uploader, "_create_sleep", lambda self, s: sleeps.append(s))
-    monkeypatch.setattr(uploader, "BIG_CREATE_BYTES", 1)  # every test file counts as big
+def test_big_videos_are_paced_by_volume_and_grouped(db, fake, tmp_path, monkeypatch):
+    """Windows test: ~25 GB of video at once, and later ~45 GB in 20 minutes, each set off
+    Google's per-user 'concurrent write request' limit for hours. Large items are now added at
+    an hourly pace (in GB), grouped up to 10 GB per request, while small ones are never held."""
+    monkeypatch.setattr(uploader, "BIG_CREATE_BYTES", 1)  # every test file counts as large
     batches = []
-    a, c, _ = _setup(db, fake, tmp_path, per=3)
+    a, c, paths = _setup(db, fake, tmp_path, per=3)
+    sizes = sorted(p.stat().st_size for p in paths)
+    # Room for two of the three files in "this hour".
+    db.set_kv("big_video_gb_per_hour", (sizes[0] + sizes[1] + 1) / 1e9)
     orig = c.batch_create
 
     def spy(items, album_id=None):
@@ -275,10 +277,27 @@ def test_big_videos_are_added_one_per_request_with_a_gap(db, fake, tmp_path, mon
         return orig(items, album_id)
 
     monkeypatch.setattr(c, "batch_create", spy)
+    still, phase, msg = _run(db, c, a, seconds=60, until=lambda up: up.phase == "pacing")
+    assert phase == "pacing" and "GB per hour" in msg
+    assert _counts(db).get("done") == 2 and sum(batches) == 2, batches
+    # An hour later (the window empties) the rest goes in.
+    db.set_kv("big_video_recent", [])
     still, *_ = _run(db, c, a)
     assert not still and _counts(db).get("done") == 3
-    assert batches and all(n == 1 for n in batches), batches
-    assert sleeps.count(uploader.BIG_CREATE_GAP_S) >= 2
+
+
+def test_big_video_pace_learns(db):
+    pace = uploader.BigVideoPace(db)
+    assert pace.rate_gb() == pace.START_GB and pace.allowance() == int(pace.START_GB * 1e9)
+    pace.record(int(15e9))
+    assert pace.allowance() == int(5e9) and not pace.window_empty()
+    assert pace.slow_down() == pace.START_GB / 2
+    for _ in range(5):
+        pace.slow_down()
+    assert pace.rate_gb() == pace.MIN_GB  # never below the minimum
+    db.set_kv("big_video_calm_since", time.time() - 4 * 3600)  # hours without trouble
+    pace.record(1)
+    assert pace.rate_gb() == pace.MIN_GB + pace.STEP_GB
 
 
 def test_concurrent_write_limit_explains_itself(db, fake, tmp_path, monkeypatch):

@@ -81,7 +81,7 @@ secrets, personal email addresses, the OAuth client JSON, tokens, ledgers or log
 
 *Last updated: 2026-12-18, commit after 029083b.*
 
-**Works and is tested.** 477 automated tests (all passing), plus Playwright end-to-end runs of the UI
+**Works and is tested.** 478 automated tests (all passing), plus Playwright end-to-end runs of the UI
 against the fake Google.
 
 - Scanning a drive: fast listing, then a deep pass with dates, dimensions and fingerprints.
@@ -365,6 +365,29 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 9. Optional: a menu-bar status item for the Mac app.
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-18 midday (build session). Large videos are now paced by volume.**
+  - **The evidence.** The concurrent-write 429 came back at 08:12, after ~45 GB of big items
+    were created in 20 min, one per request. It then hit every item in turn, so it is
+    account-wide and not one stuck item. Research by the tester: Google publishes no number;
+    rclone users see the same error, often clearing after 2–3 h; one reports ~50–60 GB/day.
+  - **Why volume, not request count.** Our data points to volume: the 18h hour had ~63
+    batchCreates with 13 GB and no trouble, while the 08:12 episode followed only ~15
+    requests carrying 45 GB.
+  - **What was built.** `uploader.BigVideoPace` adds items of 1 GB or more (`BIG_CREATE_BYTES`)
+    at most N GB per rolling hour.
+    - N starts at 20 GB. It halves on each concurrent-write episode (minimum 5) and rises 5 GB
+      after 3 calm hours (maximum 60).
+    - State lives in kv: `big_video_gb_per_hour`, `big_video_recent`, `big_video_calm_since`.
+    - Big items are grouped up to 10 GB per batchCreate (`BIG_BATCH_MAX_BYTES`). Small items
+      are never held back.
+    - Big uploads pause when more than 2 hours' worth of big items is waiting to be created,
+      so tokens don't age.
+    - When only paced items remain, the phase is `pacing`. The snapshot field `pacing` gives
+      the UI its "Google accepts about N GB of large videos per hour… X waiting, about Y" text.
+  - The fixed 60 s gap and the "one big item per request" rule are gone (replaced by the pace).
+  - **Open:** tune START_GB from real runs. If the 429 still appears at 20 GB/h, the pace
+    halves by itself.
 
 - **2026-12-18 07:55 (build session).** The tester installed 4990576 at 07:50. The
   concurrent-write 429 had repeated every 600 s until then.

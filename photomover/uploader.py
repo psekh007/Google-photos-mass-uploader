@@ -149,6 +149,7 @@ class Uploader:
         self._skip: set[tuple[str, int]] = set()
         self._create_fail_streak = 0
         self._create_rate_wait = 0.0
+        self.pace = BigVideoPace(db)
         self._last_batch: list[Unit] = []  # the batch being sent (named in rate-limit log lines)
         self._create_rate_since = 0.0  # when the current run of "too many requests" on creates began
         self._outage: list[tuple[float, Any]] = []
@@ -352,7 +353,8 @@ class Uploader:
                 self._last_refill = time.monotonic()
                 self._refill()
             started = self._schedule()
-            busy = bool(self._inflight) or bool(self._create_q) or self._create_running()
+            busy = (bool(self._inflight) or self._create_running()
+                    or (bool(self._create_q) and not self._big_gated()))
             if not started and not busy:
                 if not self._queue and not self._refill():
                     if scanning:
@@ -371,6 +373,13 @@ class Uploader:
                         time.sleep(min(2.0, max(0.2, soonest)))
                         if soonest <= 0:
                             self._not_before = {k: v for k, v in self._not_before.items() if v > time.monotonic()}
+                        continue
+                    if self._big_gated():
+                        info = self.pacing_info() or {}
+                        self._set_phase("pacing", "Adding the large videos to Google Photos at about "
+                                        f"{info.get('rate_gb_per_hour', 0):.0f} GB per hour, so Google keeps "
+                                        "accepting them. Nothing to do; it continues by itself.")
+                        time.sleep(1.0)
                         continue
                     self._flush_creates(force=True, final=True)
                     if not self._create_q:
@@ -672,6 +681,11 @@ class Uploader:
             if u.key in self._inflight or self._not_before.get(u.key, 0) > time.monotonic():
                 continue
             if self._root(u.source_id) is None:
+                continue
+            if u.size >= BIG_CREATE_BYTES and self._big_backlog() >= 2 * self.pace.rate_gb() * 1e9:
+                # Enough large videos already wait their turn to be added; uploading more now would
+                # only let their upload tokens age (they expire after a day).
+                self._defer(u, 300)
                 continue
             with self._lock:
                 self._inflight[u.key] = u
@@ -1340,8 +1354,31 @@ class Uploader:
                 ready.add(album)
         return ready
 
+    def _big_gated(self) -> bool:
+        """Only large videos are waiting to be added, and this hour's allowance is used up."""
+        with self._lock:
+            if not self._create_q or any(u.size < BIG_CREATE_BYTES for u in self._create_q):
+                return False
+            first = min(u.size for u in self._create_q)
+        return first > self.pace.allowance() and not self.pace.window_empty()
+
+    def _big_backlog(self) -> int:
+        with self._lock:
+            return (sum(u.size for u in self._create_q if u.size >= BIG_CREATE_BYTES)
+                    + sum(u.size for u in self._inflight.values() if u.size >= BIG_CREATE_BYTES))
+
+    def pacing_info(self) -> dict[str, Any] | None:
+        """For the screen: large videos waiting because of the hourly pace."""
+        with self._lock:
+            waiting = sum(u.size for u in self._create_q if u.size >= BIG_CREATE_BYTES)
+        if not waiting:
+            return None
+        rate = self.pace.rate_gb()
+        return {"rate_gb_per_hour": rate, "waiting_bytes": waiting,
+                "eta_s": max(self.pace.next_room_in() if self._big_gated() else 0.0, waiting / (rate * 1e9) * 3600)}
+
     def _maybe_flush_creates(self) -> None:
-        if self._create_running():
+        if self._create_running() or self._big_gated():
             return
         ready = self._ready_albums()
         if ready is None or ready:
@@ -1370,15 +1407,30 @@ class Uploader:
         while True:
             with self._lock:
                 cand = [u for u in self._create_q if albums is None or u.album_id in albums]
-                if not cand:
-                    return
-                album = cand[0].album_id
-                same = [u for u in cand if u.album_id == album]
-                # A very large video goes alone: one batch with ~25 GB of video (5 items) set off
-                # Google's per-user "concurrent write request" limit for hours (Windows test).
-                big = [u for u in same if u.size >= BIG_CREATE_BYTES]
-                small = [u for u in same if u.size < BIG_CREATE_BYTES]
-                batch = small[: config.BATCH_CREATE_MAX_ITEMS] if small else big[:1]
+                small = [u for u in cand if u.size < BIG_CREATE_BYTES]
+                if small:  # photos and small videos are never held back
+                    album = small[0].album_id
+                    batch = [u for u in small if u.album_id == album][: config.BATCH_CREATE_MAX_ITEMS]
+                else:
+                    # Large videos are paced by volume (see BigVideoPace) and grouped up to
+                    # BIG_BATCH_MAX_BYTES per request, so neither the gigabytes nor the number of
+                    # write requests come in bursts.
+                    big = [u for u in cand if u.size >= BIG_CREATE_BYTES]
+                    if not big:
+                        return
+                    room = min(self.pace.allowance(), BIG_BATCH_MAX_BYTES)
+                    empty = self.pace.window_empty()
+                    batch, total, album = [], 0, None
+                    for u in big:  # in queue order, every item that still fits this hour
+                        if batch and (u.album_id != album or len(batch) >= config.BATCH_CREATE_MAX_ITEMS):
+                            continue
+                        # (an item larger than a whole hour's allowance goes alone once the hour is clear)
+                        if total + u.size <= room or (not batch and empty):
+                            batch.append(u)
+                            total += u.size
+                            album = u.album_id
+                    if not batch:
+                        return  # over this hour's allowance; the main loop says so and tries again
                 for u in batch:
                     self._create_q.remove(u)
                 self._last_batch = list(batch)
@@ -1392,8 +1444,9 @@ class Uploader:
                 return
             if not ok:
                 return
-            if any(u.size >= BIG_CREATE_BYTES for u in batch):
-                self._create_sleep(BIG_CREATE_GAP_S)  # let Google take in a big video before the next write
+            big_bytes = sum(u.size for u in batch if u.size >= BIG_CREATE_BYTES)
+            if big_bytes:
+                self.pace.record(big_bytes)
 
     def _album_google_id(self, album_id: int | None) -> str | None:
         if album_id is None or self.settings.get("album_mode") == "flat":
@@ -1624,15 +1677,17 @@ class Uploader:
                 # Google: wait at least 30 s after a 429. Ordinary slowdown, not a failure.
                 wait = min(CREATE_RATE_MAX, max(CREATE_RATE_MIN, e.retry_after or 0, self._create_rate_wait * 2))
                 self._create_rate_wait = wait
+                busy = "concurrent write" in f"{e.args[0]} {e.detail}".lower()
                 if not self._create_rate_since:
                     self._create_rate_since = time.monotonic()
+                    if busy:
+                        self.pace.slow_down()
                     if not self.db.get_kv("google_limit_since"):  # kept across restarts
                         self.db.set_kv("google_limit_since", time.time())
                 # Everything Google said, so a long limit can be understood from the log.
                 log.warning("Google is limiting new items (HTTP %s, %s: %s); next try in %ds; batch: %s",
                             e.status, e.detail or "no details", e.args[0][:300], wait,
                             ", ".join(f"{u.kind} {u.id} ({u.size / 1e9:.2f} GB)" for u in self._last_batch))
-                busy = "concurrent write" in f"{e.args[0]} {e.detail}".lower()
                 if wait >= CREATE_RATE_SHOW:
                     # Persistent: say so on screen, and stop sending more bytes meanwhile (their upload
                     # tokens would only age). Items already uploaded stay queued and are added later.
@@ -1803,7 +1858,7 @@ class Uploader:
             "auto": bool(self.settings.get("concurrency_auto", True)), "limit_bps": self.throttle.rate,
             "speed_bps": sp, "inflight": inflight, "pending_creates": pending, "session": dict(self.stats),
             "quota": self.quota.snapshot(), "kept_awake": self.awake.active,
-            "preparing": self.preparing,
+            "preparing": self.preparing, "pacing": self.pacing_info(),
         }
 
 
@@ -1817,7 +1872,71 @@ _piece_lock = threading.Lock()
 CREATE_RATE_MIN, CREATE_RATE_MAX, CREATE_RATE_SHOW = 30.0, 600.0, 120.0
 # Items this large are added to the library one per request, with a pause after each.
 BIG_CREATE_BYTES = 1_000_000_000
-BIG_CREATE_GAP_S = 60.0
+BIG_BATCH_MAX_BYTES = 10_000_000_000
+
+
+class BigVideoPace:
+    """How many GB of large videos to add to Google Photos per hour.
+
+    Google has an undocumented per-user limit ("concurrent write request"). In the Windows test
+    it hit after ~25 GB of video arrived at once and again after ~45 GB in 20 minutes, and each
+    time it lasted hours. So large items are added at a steady pace: start at START_GB per hour,
+    halve it whenever Google says that again, and raise it slowly after hours without trouble.
+    The pace and the last hour's additions are kept in the ledger, so restarts don't reset them."""
+
+    START_GB, MIN_GB, MAX_GB, STEP_GB = 20.0, 5.0, 60.0, 5.0
+    CALM_HOURS = 3.0
+    WINDOW_S = 3600.0
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        self._lock = threading.Lock()
+
+    def rate_gb(self) -> float:
+        try:
+            return float(self.db.get_kv("big_video_gb_per_hour") or self.START_GB)
+        except (TypeError, ValueError):
+            return self.START_GB
+
+    def _recent(self) -> list[list[float]]:
+        now = time.time()
+        rows = self.db.get_kv("big_video_recent") or []
+        return [r for r in rows if isinstance(r, list) and len(r) == 2 and now - float(r[0]) < self.WINDOW_S]
+
+    def window_empty(self) -> bool:
+        return not self._recent()
+
+    def allowance(self) -> int:
+        """Bytes of large items that may be added right now."""
+        used = sum(float(b) for _t, b in self._recent())
+        return max(0, int(self.rate_gb() * 1e9 - used))
+
+    def next_room_in(self) -> float:
+        """Seconds until the oldest addition leaves the hour window."""
+        rec = self._recent()
+        return max(0.0, self.WINDOW_S - (time.time() - min(float(t) for t, _b in rec))) if rec else 0.0
+
+    def record(self, nbytes: int) -> None:
+        with self._lock:
+            rec = self._recent() + [[time.time(), float(nbytes)]]
+            self.db.set_kv("big_video_recent", rec)
+            calm_since = float(self.db.get_kv("big_video_calm_since") or time.time())
+            if not self.db.get_kv("big_video_calm_since"):
+                self.db.set_kv("big_video_calm_since", calm_since)
+            rate = self.rate_gb()
+            if rate < self.MAX_GB and time.time() - calm_since > self.CALM_HOURS * 3600:
+                self.db.set_kv("big_video_gb_per_hour", min(self.MAX_GB, rate + self.STEP_GB))
+                self.db.set_kv("big_video_calm_since", time.time())
+                log.info("Large videos: Google has kept up for a while; now up to %.0f GB per hour",
+                         min(self.MAX_GB, rate + self.STEP_GB))
+
+    def slow_down(self) -> float:
+        with self._lock:
+            rate = max(self.MIN_GB, self.rate_gb() / 2)
+            self.db.set_kv("big_video_gb_per_hour", rate)
+            self.db.set_kv("big_video_calm_since", time.time())
+            log.warning("Large videos: Google asked to slow down; now at most %.0f GB per hour", rate)
+            return rate
 
 
 def _piece_ok(path: Any, size: Any) -> bool:
