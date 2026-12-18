@@ -48,7 +48,9 @@ jobs:
           test -f ~/Library/LaunchAgents/app.photomover.resume.plist
           ~/PhotoMover/venv/bin/python -c "import webview, AppKit; print('pywebview', webview.__version__ if hasattr(webview,'__version__') else 'ok')"
           ~/PhotoMover/tools/bin/ffmpeg -version | head -1
-          exiftool -ver || "$HOME/PhotoMover/tools/Image-ExifTool-13.69/exiftool" -ver
+          # The app works without exiftool, and the download sites are sometimes flaky: warn only.
+          exiftool -ver || "$HOME/PhotoMover/tools/Image-ExifTool-13.69/exiftool" -ver \
+            || echo "::warning::exiftool was not installed (download failed); the app retries at next start"
 
       - name: Open the app window and take a screenshot
         run: |
@@ -75,6 +77,18 @@ jobs:
           sleep 3
           test ! -f ~/PhotoMover/app.url
 
+      - name: Mac test kit (exactly what a helper with a Mac will run)
+        run: |
+          ditto -x -k dist/Photo-Mover-Mac-test-kit.zip "$RUNNER_TEMP/kit"
+          mkdir -p ~/Desktop
+          cd "$RUNNER_TEMP/kit/Photo Mover Mac test"
+          TERM=dumb bash "Run Mac Test.command" < /dev/null
+          mkdir -p "$RUNNER_TEMP/kit-results"
+          cp ~/Desktop/Photo\ Mover\ test\ results*.zip "$RUNNER_TEMP/kit-results/"
+          ditto -x -k "$RUNNER_TEMP"/kit-results/*.zip "$RUNNER_TEMP/kit-results/x"
+          cat "$RUNNER_TEMP"/kit-results/x/*/SUMMARY.txt
+          grep -q "Photo Mover Mac test: PASSED" "$RUNNER_TEMP"/kit-results/x/*/SUMMARY.txt
+
       - name: Full test suite on macOS
         if: ${{ inputs.full_tests }}
         run: |
@@ -87,5 +101,7 @@ jobs:
           name: photo-mover-mac
           path: |
             dist/Photo-Mover-mac.zip
+            dist/Photo-Mover-Mac-test-kit.zip
+            ${{ runner.temp }}/kit-results/
             ${{ runner.temp }}/window.png
             ~/PhotoMover/logs/

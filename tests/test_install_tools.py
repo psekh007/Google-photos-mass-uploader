@@ -117,3 +117,23 @@ def test_video_without_status_counts_as_present():
 
     r = C().batch_get(["a", "b", "c"])
     assert [(x.processed, x.state) for x in r] == [(True, "READY"), (False, "PROCESSING"), (True, "READY")]
+
+
+def test_mac_test_kit_is_built_and_refuses_to_run_off_a_mac(tmp_path):
+    import zipfile
+
+    from photomover import mactest
+
+    import subprocess
+    import sys
+
+    if sys.platform != "darwin":
+        assert mactest.main(str(tmp_path / "out"), None) == 2  # only on a Mac
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run([sys.executable, str(root / "macapp" / "build_app.py")], check=True, capture_output=True)
+    names = zipfile.ZipFile(root / "dist" / "Photo-Mover-Mac-test-kit.zip").namelist()
+    assert "Photo Mover Mac test/Run Mac Test.command" in names
+    assert "Photo Mover Mac test/READ ME - Mac test.txt" in names
+    assert any(n.endswith("Photo Mover.app/Contents/MacOS/PhotoMover") for n in names)

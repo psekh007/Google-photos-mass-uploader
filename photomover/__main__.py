@@ -205,6 +205,12 @@ def cmd_doctor(_: argparse.Namespace) -> int:
     return 1 if any(c.status == doctor.FAIL for c in checks) else 0
 
 
+def cmd_mactest(args: argparse.Namespace) -> int:
+    from . import mactest
+
+    return mactest.main(args.out, args.app)
+
+
 def cmd_selftest(args: argparse.Namespace) -> int:
     from . import doctor
 
@@ -767,6 +773,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-speed-test", action="store_true", help="with plan: skip the upload speed test")
     p.add_argument("--with-names", action="store_true",
                    help="with diagnostics: keep file and folder names (hidden by default)")
+    p.add_argument("--out", help=argparse.SUPPRESS)  # mactest: results folder
+    p.add_argument("--app", help=argparse.SUPPRESS)  # mactest: path of Photo Mover.app
     p.add_argument("-v", "--verbose", action="store_true")
     p.add_argument("--version", action="version", version=f"{config.APP_NAME} {config.APP_VERSION}")
     p.add_argument("command", nargs="?", default=None,
@@ -779,7 +787,7 @@ def main(argv: list[str] | None = None) -> int:
                 "report": cmd_report, "sources": cmd_sources, "diagnostics": cmd_diagnostics,
                 "setup-client": cmd_setup_client, "signin": cmd_signin, "signout": cmd_signout,
                 "account": cmd_account, "plan": cmd_plan, "upload": cmd_upload, "verify": cmd_verify,
-                "retry": cmd_retry, "window": cmd_window}
+                "retry": cmd_retry, "window": cmd_window, "mactest": cmd_mactest}
     if args.cli:
         if args.command and args.command not in commands:
             args.paths = [args.command, *args.paths]

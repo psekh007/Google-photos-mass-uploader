@@ -58,6 +58,34 @@ def make_icon(dest_png: Path) -> Image.Image:  # noqa: F821
     return img
 
 
+def _zip(stage: Path, out: Path, extra: dict[str, tuple[str, int]], folder: str = "") -> None:
+    """Zip the staged app (keeping the executable bits) plus extra text files."""
+    pre = folder + "/" if folder else ""
+    out.unlink(missing_ok=True)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        if folder:
+            zi = zipfile.ZipInfo(pre)
+            zi.external_attr = (0o40755 << 16) | 0x10
+            z.writestr(zi, b"")
+        for p in sorted(stage.rglob("*")):
+            rel = pre + p.relative_to(stage).as_posix()
+            if p.is_dir():
+                zi = zipfile.ZipInfo(rel + "/")
+                zi.external_attr = (0o40755 << 16) | 0x10
+                z.writestr(zi, b"")
+                continue
+            zi = zipfile.ZipInfo(rel)
+            mode = 0o755 if (p.stat().st_mode & 0o111) else 0o644
+            zi.external_attr = (0o100000 | mode) << 16
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(zi, p.read_bytes())
+        for name, (text, mode) in extra.items():
+            zi = zipfile.ZipInfo(pre + name)
+            zi.external_attr = (0o100000 | mode) << 16
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(zi, text)
+
+
 def build() -> Path:
     DIST.mkdir(exist_ok=True)
     stage = DIST / "stage"
@@ -97,21 +125,15 @@ def build() -> Path:
     }
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
     out = DIST / "Photo-Mover-mac.zip"
-    out.unlink(missing_ok=True)
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for p in sorted(stage.rglob("*")):
-            rel = p.relative_to(stage).as_posix()
-            if p.is_dir():
-                zi = zipfile.ZipInfo(rel + "/")
-                zi.external_attr = (0o40755 << 16) | 0x10
-                z.writestr(zi, b"")
-                continue
-            zi = zipfile.ZipInfo(rel)
-            mode = 0o755 if (p.stat().st_mode & 0o111) else 0o644
-            zi.external_attr = (0o100000 | mode) << 16
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            z.writestr(zi, p.read_bytes())
-        z.writestr("READ ME FIRST.txt", (ROOT / "INSTALL-MAC.md").read_text() if (ROOT / "INSTALL-MAC.md").exists() else "")
+    guide = (ROOT / "INSTALL-MAC.md").read_text() if (ROOT / "INSTALL-MAC.md").exists() else ""
+    _zip(stage, out, {"READ ME FIRST.txt": (guide, 0o644)})
+    # The one-click test kit for a helper with a Mac (no photos, drive or Google account needed).
+    kit = DIST / "Photo-Mover-Mac-test-kit.zip"
+    _zip(stage, kit, {
+        "Run Mac Test.command": ((ROOT / "macapp" / "Run Mac Test.command").read_text(), 0o755),
+        "READ ME - Mac test.txt": ((ROOT / "macapp" / "MAC-TEST-README.txt").read_text(), 0o644),
+    }, folder="Photo Mover Mac test")
+    print(f"Built {kit} ({kit.stat().st_size // 1024} KB)")
     print(f"Built {out} ({out.stat().st_size // 1024} KB), version {ver}")
     return out
 
