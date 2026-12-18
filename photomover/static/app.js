@@ -904,6 +904,19 @@ function simpleModel(d) {
     m.title = "Continuing where it left off…";
     m.msg = "Photo Mover was interrupted while moving your photos (for example by a power cut or a restart). " +
       (d.auto_resume_in > 0 ? `It continues by itself in ${d.auto_resume_in} seconds.` : "It continues by itself as soon as it can.");
+    const acct = d.account || {};
+    if (acct.client && !acct.signed_in) {
+      m.title = "Sign in to continue";
+      m.msg = "Photo Mover was interrupted while moving your photos. Sign in to Google again and it continues by itself.";
+      m.acts.push(["signin", "Sign in with Google…"], ["autocancel", "Not now", true]);
+      return m;
+    }
+    if (acct.signed_in && !acct.confirmed) {
+      m.title = "Confirm the account to continue";
+      m.msg = `Is ${acct.email} the right Google account? Confirm it and Photo Mover continues by itself.`;
+      m.acts.push(["confirm", "Yes, use this account"], ["autocancel", "Not now", true]);
+      return m;
+    }
     if (d.auto_resume_note) m.hint = "Waiting: " + d.auto_resume_note + " (trying again every 30 seconds)";
     m.acts.push(["upload", "Continue now"], ["autocancel", "Not now", true]);
     return m;
@@ -1168,7 +1181,7 @@ const SIMPLE_ACTS = {
     const email = STATE && STATE.account && STATE.account.email;
     if (!email) return;
     await api("/api/auth/confirm", { body: { email } });
-    toast("Thanks! Next: choose your photos.");
+    toast(STATE.auto_resume_in != null ? "Thanks! Continuing where it left off." : "Thanks! Next: choose your photos.");
   },
   signout: async () => {
     if (!confirm("Sign out and use a different Google account?")) return;

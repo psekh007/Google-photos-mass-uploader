@@ -20,8 +20,11 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class FakeAuth:
-    def __init__(self, ok=True, why=""):
-        self.ok, self.why = ok, why
+    def __init__(self, ok=True, why="", confirmed=True):
+        self.ok, self.why, self.confirmed = ok, why, confirmed
+
+    def status(self):
+        return {"confirmed": self.confirmed}
 
     def ready_to_upload(self):
         return self.ok, self.why
@@ -83,6 +86,22 @@ def test_waits_until_ready_then_gives_up(db, monkeypatch):
     assert _wait(lambda: st.auto_resume_at is None, 5)
     assert not calls
     assert db.scalar("SELECT COUNT(*) FROM events WHERE kind='auto_resume_gave_up'") == 1
+
+
+def test_keeps_waiting_for_sign_in(db, monkeypatch):
+    db.set_kv(appm.UPLOAD_WANTED, "1")
+    monkeypatch.setattr(appm, "AUTO_RESUME_GIVE_UP", 0.5)
+    auth = FakeAuth(False, "Sign in to Google first.", confirmed=False)
+    st, calls = _state(db, auth)
+    appm.schedule_auto_resume(st, delay=0.1)
+    assert _wait(lambda: st.auto_resume_note == "Sign in to Google first.", 5)
+    time.sleep(0.8)
+    st.auto_resume_at = time.time()
+    time.sleep(1.0)
+    assert st.auto_resume_at is not None, "gave up while waiting for the person to sign in"
+    auth.ok, auth.confirmed = True, True  # the person signs in and confirms
+    st.auto_resume_at = time.time()
+    assert _wait(lambda: calls, 5)
 
 
 def test_stop_and_quit_clear_the_wish(db):

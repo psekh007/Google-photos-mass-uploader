@@ -843,6 +843,7 @@ def schedule_auto_resume(st: AppState, delay: float = AUTO_RESUME_DELAY) -> bool
     give_up = time.monotonic() + AUTO_RESUME_GIVE_UP
 
     def run() -> None:
+        nonlocal give_up
         while not st.stopping.is_set():
             at = st.auto_resume_at
             if at is None:
@@ -869,6 +870,12 @@ def schedule_auto_resume(st: AppState, delay: float = AUTO_RESUME_DELAY) -> bool
                 except Exception as e:  # never let this thread die silently
                     log.exception("Auto-resume failed")
                     why = f"{type(e).__name__}: {e}"
+            try:
+                needs_person = not st.auth.status().get("confirmed")
+            except Exception:
+                needs_person = False
+            if needs_person:  # waiting for the person to sign in or confirm: never give up on that
+                give_up = time.monotonic() + AUTO_RESUME_GIVE_UP
             if time.monotonic() > give_up:
                 st.auto_resume_at = None
                 st.db.event("auto_resume_gave_up", f"Could not continue by itself: {why}. Press Continue.",

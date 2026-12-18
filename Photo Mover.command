@@ -157,6 +157,17 @@ if [ $# -eq 0 ]; then
     if [ $status -eq 0 ]; then
         echo
         echo "This window can be closed now."
+        # Windows test mode: WSL stops Ubuntu (and Photo Mover with it) seconds after its last
+        # window closes. Keep it running with a hidden helper that ends by itself once Photo Mover
+        # has quit (its running.flag is removed on a clean exit).
+        if [ -n "${WSL_DISTRO_NAME:-}" ] && command -v powershell.exe >/dev/null 2>&1 \
+                && ! pgrep -f "pm-keepalive" >/dev/null 2>&1; then
+            flag="${PHOTOMOVER_HOME:-$HOME/PhotoMover}/running.flag"
+            loop="while [ -f $flag ]; do sleep 30; done # pm-keepalive"
+            powershell.exe -NoProfile -WindowStyle Hidden -Command \
+                "Start-Process wsl.exe -WindowStyle Hidden -ArgumentList '-d','$WSL_DISTRO_NAME','-e','sh','-c','\"$loop\"'" \
+                >/dev/null 2>&1 || true
+        fi
         # In macOS Terminal, close this window by itself a moment after the script ends
         # (only this window, found by its tty; never other Terminal windows).
         if [ "$(uname)" = "Darwin" ] && [ "${TERM_PROGRAM:-}" = "Apple_Terminal" ]; then
