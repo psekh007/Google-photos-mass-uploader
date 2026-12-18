@@ -150,16 +150,20 @@ body.simple #toasts { bottom: 24px; }
 @media (max-width: 720px) { .s-steps, .s-stats { grid-template-columns: 1fr !important; } }
 /* Three step cards side by side need ~940 px (Windows display scaling makes windows narrower in CSS pixels). */
 @media (max-width: 940px) { .s-steps { grid-template-columns: 1fr !important; } }
-.s-step { background: var(--bg); border-radius: 18px; padding: 16px 18px; display: grid;
-  grid-template-columns: 34px minmax(0, 1fr); column-gap: 14px; align-items: center; border: 2px solid transparent; }
-.s-step > div:last-child { min-width: 0; }
-.s-step .dot { width: 34px; height: 34px; border-radius: 50%; flex: none; display: flex; align-items: center;
+/* Stack the cards whenever they would be narrow, measured in text size (em), so a bigger
+   minimum font, text zoom or display scaling can never squeeze the text into a sliver. */
+.s-steps-wrap { container-type: inline-size; }
+@container (max-width: 52em) { .s-steps { grid-template-columns: 1fr !important; } }
+.s-step { background: var(--bg); border-radius: 18px; padding: 16px 18px; display: flex;
+  gap: 14px; align-items: center; border: 2px solid transparent; min-width: 0; }
+.s-step > div:last-child { min-width: 0; flex: 1 1 auto; }
+.s-step .dot { width: 34px; height: 34px; min-width: 34px; border-radius: 50%; flex: none; display: flex; align-items: center;
   justify-content: center; font-weight: 700; background: var(--bg2); color: var(--muted); }
 .s-step.done .dot { background: var(--green-bg); color: var(--green); }
 .s-step.now { border-color: #7b8cff; }
 .s-step.now .dot { background: linear-gradient(135deg, #4f8cff, #9b5cf6); color: #fff; }
 .s-step.warn .dot { background: var(--amber-bg); color: var(--amber); }
-.s-step .t { font-weight: 600; }
+.s-step .t { font-weight: 600; overflow-wrap: anywhere; }
 .s-step .d { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 
 .s-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }

@@ -331,8 +331,10 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 - Bash on macOS CI: `${URL%%/?*}` is a glob; escape it as `${URL%%/\?*}`. CI images need a
   venv (pip is "externally managed").
 - pywebview: set the Dock icon *after* `webview.start` (`AppHelper.callAfter`), or it is blank.
-- Windows display scaling squeezed the step cards. The fix was the 940 px breakpoint, not
-  caching (every response is already `no-store`).
+- The simple view's step cards were squeezed on the tester's Windows Chrome even at about
+  1100 px, which could not be reproduced at default font sizes. They now stack using a
+  **container query in em** (`.s-steps-wrap`, 52em), so larger text or zoom stacks them too.
+  The cards use flex, with the badge at a fixed 34 px. Waiting for the tester to confirm.
 - In background mode, "Photo Mover 0.1.0 starting" is logged twice (launcher plus server).
   This is expected.
 
