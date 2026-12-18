@@ -1573,6 +1573,8 @@ class Uploader:
             self.db.event("google_limit_over", "Google accepts new photos again after "
                           f"{int((time.time() - began) // 60)} min of limits")
             self.db.set_kv("google_limit_since", None)
+            # Hours spent blocked are not calm hours: don't let them raise the pace.
+            self.db.set_kv("big_video_calm_since", time.time())
         self._create_rate_wait = 0.0
         self._create_rate_since = 0.0
         self._limit_tries = 0
@@ -1903,7 +1905,8 @@ class BigVideoPace:
     halve it whenever Google says that again, and raise it slowly after hours without trouble.
     The pace and the last hour's additions are kept in the ledger, so restarts don't reset them."""
 
-    START_GB, MIN_GB, MAX_GB, STEP_GB = 20.0, 5.0, 60.0, 5.0
+    # Windows test: after the first bursts, Google let in only ~2-8 GB of large video per hour.
+    START_GB, MIN_GB, MAX_GB, STEP_GB = 20.0, 2.0, 60.0, 5.0
     CALM_HOURS = 3.0
     WINDOW_S = 3600.0
 

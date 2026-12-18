@@ -366,6 +366,21 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-18 ~14:00 (build session).** The concurrent-write limit cleared at 13:06 after
+  218 min.
+  - One 7.84 GB part went in, then the very next big item got the 429 again, 1 s later.
+  - Pattern: after each clear, about one big item (2.8–7.8 GB) gets in and the limit re-arms.
+    Over ~11 h, Google accepted only ~55 GB of big video after the first bursts, so the
+    sustained rate looks like ~2–8 GB/h.
+  - Fixes: (1) bug: hours spent blocked counted as "calm" and raised the pace at the moment
+    of clearing. Now `big_video_calm_since` resets when the limit clears. (2) BigVideoPace
+    MIN_GB lowered from 5 to 2.
+  - Remaining in the test: part 3 (7.59 GB, token 01:04; the 20 h re-upload is due ~21:04 if
+    still blocked) and part 8 (6.33 GB).
+  - **For the real 2 TB:** expect large videos (≥1 GB) to go in at a few GB per hour once
+    Google's limit kicks in. Tell the owner/client the realistic timeline, and consider
+    showing an estimated finish date based on the learned pace.
+
 - **2026-12-18 (build session). Clearer "waiting for Google" screen** (owner's request: the
   client must see that Photo Mover is still working during Google's limit).
   - Simple view, phase `waiting_google`: title "Still working — waiting for Google", a plain
