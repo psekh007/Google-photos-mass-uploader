@@ -45,7 +45,7 @@ from .jobs import JobBusy, JobManager
 from .notify import Notifier
 from .photos_api import ApiError, PhotosClient
 from .quota import QuotaCounter
-from .uploader import Uploader, progress_numbers
+from .uploader import Uploader, progress_numbers, time_left
 
 log = logging.getLogger("photomover.app")
 
@@ -245,7 +245,7 @@ def status_pill(st: AppState, summary: dict[str, Any], sources: list[dict[str, A
 def build_state(st: AppState) -> dict[str, Any]:
     summary = st.summary()
     sources = st.sources()
-    return {
+    out: dict[str, Any] = {
         "version": config.APP_VERSION,
         "status": status_pill(st, summary, sources),
         "job": st.jobs.snapshot(),
@@ -267,6 +267,12 @@ def build_state(st: AppState) -> dict[str, Any]:
         "auto_resume_note": st.auto_resume_note if st.auto_resume_at else "",
         **st.extra(),
     }
+    try:
+        out["time_left"] = time_left(st.db, out["progress"], out["quota"], out["upload"])
+    except Exception:  # noqa: BLE001 - an estimate must never break the screen
+        log.debug("time-left estimate failed", exc_info=True)
+        out["time_left"] = None
+    return out
 
 
 def create_app(st: AppState) -> FastAPI:

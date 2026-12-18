@@ -572,6 +572,25 @@ async function loadLog() {
 
 
 // ------------------------------------------------------------------ upload (overview)
+// The overall estimate (server: uploader.time_left): the slowest of connection speed, Google's pace
+// for large videos and Google's daily request limit decides.
+function roughDur(s) {
+  if (s < 3600) return Math.max(1, Math.round(s / 60)) + " min";
+  if (s < 36 * 3600) { const hr = Math.round(s / 3600); return hr + (hr === 1 ? " hour" : " hours"); }
+  const dd = Math.round(s / 86400); return dd + (dd === 1 ? " day" : " days");
+}
+function leftText(t) {
+  if (!t || !(t.seconds > 0)) return "";
+  const f = new Date(t.finish_at * 1000);
+  const when = t.seconds > 20 * 3600 ? f.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })
+    : f.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  let out = `About ${roughDur(t.seconds)} left (finishing around ${when})`;
+  if (t.by === "pace") out += `; Google accepts about ${Math.round(t.rate_gb_per_hour)} GB of large videos per hour, and that sets the pace`;
+  else if (t.by === "quota") out += "; Google's daily limit on requests sets the pace, and Photo Mover continues by itself each day";
+  out += ".";
+  if (t.google_pause) out += " Add however long Google's current pause lasts.";
+  return out;
+}
 // A video over 10 GB being split into pieces ahead of its turn (while other files upload).
 function prepText(up) {
   const out = [];
@@ -596,9 +615,9 @@ function renderUploadBig(d) {
   let sub = `${hb(p.uploaded_bytes)} of ${hb(p.total_bytes)} uploaded · ${hn(p.uploaded_files)} files done · ${hn(p.remaining_files)} to go`;
   if (up && up.running) {
     if (up.speed_bps > 0) sub += ` · ${hb(up.speed_bps)}/s`;
-    const eta = up.speed_bps > 0 ? p.remaining_bytes / up.speed_bps : null;
-    if (eta) sub += ` · about ${hdur(eta)} left at this speed`;
   }
+  const lt = leftText(d.time_left);
+  if (lt && up && up.running) sub += " · " + lt.replace(/\.$/, "");
   $("big-sub").textContent = sub;
   $("bar").style.width = (p.percent || 0).toFixed(2) + "%";
   $("current").textContent = "";
@@ -884,7 +903,6 @@ function simpleModel(d) {
   if (running) {
     m.step = 3;
     const ph = up.phase;
-    const left = pr && up.speed_bps > 0 ? pr.remaining_bytes / up.speed_bps : null;
     m.ring = pr ? pr.percent / 100 : 0;
     m.ringOpts = { busy: ph === "uploading" || ph === "preparing" || ph === "retrying", sub: "of the data" };
     const paused = ph === "paused" || ph === "pausing";
@@ -897,7 +915,7 @@ function simpleModel(d) {
     m.msg = pr ? `${hn(pr.uploaded_files)} of ${hn(pr.uploaded_files + pr.remaining_files)} photos and videos are safely in Google Photos (${hb(pr.uploaded_bytes)} of ${hb(pr.total_bytes)}).` : "";
     if (!["uploading", "preparing", "retrying", "waiting_scan"].includes(ph) && up.message) m.msg = up.message;
     if (ph === "daily_limit" && up.resume_at) m.msg += " It continues by itself around " + new Date(up.resume_at).toLocaleString() + ".";
-    m.hint = [ph === "uploading" && left ? "About " + hdur(left) + " left at the current speed." : "", prepText(up)].filter(Boolean).join(" ");
+    m.hint = [leftText(d.time_left), prepText(up)].filter(Boolean).join(" ");
     if (ph === "waiting_google" && up.limit) {
       // Google's limit can last hours: show plainly that Photo Mover is alive and keeps trying.
       const L = up.limit, now = L.now || Date.now() / 1000;
@@ -910,7 +928,8 @@ function simpleModel(d) {
         (d.background ? " You can close this window." : "");
       m.hint = `Waiting ${hdur(now - L.since)} so far · checked with Google ${hn(L.tries)} time${L.tries === 1 ? "" : "s"} · ` +
         `last check ${hdur(now - L.last_try)} ago · ` + (next > 1 ? `next check in ${hdur(next)}` : "checking now…") +
-        (pr ? ` · ${hn(pr.uploaded_files)} of ${hn(pr.uploaded_files + pr.remaining_files)} items already safe in Google Photos.` : "");
+        (pr ? ` · ${hn(pr.uploaded_files)} of ${hn(pr.uploaded_files + pr.remaining_files)} items already safe in Google Photos.` : "") +
+        (d.time_left ? " " + leftText(d.time_left) : "");
     }
     if (ph === "pacing") {
       m.ringOpts.busy = true;

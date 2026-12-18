@@ -169,6 +169,11 @@ class Uploader:
         self.stats = {"bytes": 0, "files_done": 0, "files_failed": 0, "pieces_done": 0, "errors": 0}
         self._window: dict[str, float] = {"t0": time.monotonic(), "bytes0": 0, "errors": 0, "prev_rate": 0.0}
         self._speed_samples: deque[tuple[float, int]] = deque(maxlen=120)
+        try:  # typical upload speed, kept across restarts for the time-left estimate
+            self.avg_bps = float(db.get_kv("avg_upload_bps") or 0)
+        except (TypeError, ValueError):
+            self.avg_bps = 0.0
+        self._avg_saved = time.monotonic()
         self._last_progress = time.monotonic()
         self._moved = 0  # bytes actually sent over the network this run
         self._announced: str | None = None
@@ -1873,6 +1878,7 @@ class Uploader:
                          "stage": u.stage} for u in self._inflight.values()]
             pending = len(self._create_q)
         sp = self.speed()
+        self._note_speed(sp)
         return {
             "running": self.running, "phase": self.phase, "message": self.message, "resume_at": self.resume_at,
             "run_id": self.run_id, "started_at": self.started_at, "concurrency": self.concurrency,
@@ -1880,7 +1886,20 @@ class Uploader:
             "speed_bps": sp, "inflight": inflight, "pending_creates": pending, "session": dict(self.stats),
             "quota": self.quota.snapshot(), "kept_awake": self.awake.active,
             "preparing": self.preparing, "pacing": self.pacing_info(), "limit": self.limit_info(),
+            "avg_bps": self.avg_bps,
         }
+
+    def _note_speed(self, sp: float) -> None:
+        """Keep a slow-moving average of the speed while files are actually uploading."""
+        if sp <= 0 or self.phase != "uploading":
+            return
+        self.avg_bps = sp if self.avg_bps <= 0 else 0.98 * self.avg_bps + 0.02 * sp
+        if time.monotonic() - self._avg_saved > 120:
+            self._avg_saved = time.monotonic()
+            try:
+                self.db.set_kv("avg_upload_bps", round(self.avg_bps))
+            except Exception:  # noqa: BLE001 - only an estimate
+                log.debug("Could not save the average speed", exc_info=True)
 
 
 class _ChunkPause(Exception):
@@ -1987,6 +2006,51 @@ def _in_window(now: dt.time, start: str, end: str) -> bool:
     return now >= s or now < e
 
 
+def time_left(db: Database, progress: dict[str, Any], quota: dict[str, Any],
+              upload: dict[str, Any] | None, now: float | None = None) -> dict[str, Any] | None:
+    """Overall time left, counting the three things that can hold the upload back:
+    the connection speed, Google's pace for large videos (BigVideoPace) and Google's daily
+    request limit. The slowest of the three decides. A pause Google is imposing right now has
+    no known end, so it is flagged rather than guessed."""
+    files, rem = int(progress.get("remaining_files") or 0), int(progress.get("remaining_bytes") or 0)
+    if progress.get("done") or files <= 0:
+        return None
+    now = time.time() if now is None else now
+    speed = float((upload or {}).get("speed_bps") or 0)
+    if speed <= 0 or (upload or {}).get("phase") != "uploading":
+        speed = float((upload or {}).get("avg_bps") or 0)
+        if speed <= 0:
+            try:
+                speed = float(db.get_kv("avg_upload_bps") or 0)
+            except (TypeError, ValueError):
+                speed = 0.0
+    parts: dict[str, float] = {}
+    if speed > 0:
+        parts["speed"] = rem / speed
+    big = int(progress.get("big_remaining_bytes") or 0)
+    rate = BigVideoPace(db).rate_gb()
+    if big:
+        parts["pace"] = big / (rate * 1e9) * 3600
+    chunk = int(db.get_settings().get("chunk_mb", 256)) * 1024 * 1024
+    reqs = files + rem // max(1, chunk) + files // config.BATCH_CREATE_MAX_ITEMS + 1
+    left_today = int(quota.get("remaining") or 0)
+    limit = max(1, int(quota.get("limit") or config.REQUESTS_PER_DAY) - config.QUOTA_RESERVE)
+    if reqs > left_today:
+        try:
+            reset = dt.datetime.fromisoformat(str(quota.get("resets_at"))).timestamp()
+        except ValueError:
+            reset = now + 86400
+        extra_days = -(-(reqs - left_today) // limit) - 1
+        parts["quota"] = max(0.0, reset - now) + extra_days * 86400
+    if not parts:
+        return None
+    by = max(parts, key=lambda k: parts[k])
+    secs = parts[by]
+    return {"seconds": round(secs), "finish_at": now + secs, "by": by,
+            "rate_gb_per_hour": rate, "big_bytes": big, "quota_days": round(reqs / limit, 1),
+            "google_pause": bool(upload and upload.get("phase") == "waiting_google")}
+
+
 def eta_seconds(remaining_bytes: int, speed_bps: float) -> float | None:
     if speed_bps <= 0:
         return None
@@ -2002,6 +2066,7 @@ def progress_numbers(db: Database, summary: dict[str, Any] | None = None) -> dic
     pct = (100.0 * up["bytes"] / total) if total else 0.0
     return {"uploaded_bytes": up["bytes"], "uploaded_files": up["count"], "remaining_bytes": rem["bytes"] + nf["bytes"],
             "remaining_files": rem["count"] + nf["count"], "total_bytes": total,
+            "big_remaining_bytes": int(s.get("big_remaining", {}).get("bytes", 0)),
             "percent": round(pct, 2) if total else 0.0,
             # Big videos still waiting to be split count as left to do (e.g. ffmpeg was missing and
             # has been installed since), unless the user chose to skip them.

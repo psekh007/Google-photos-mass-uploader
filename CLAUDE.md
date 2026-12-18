@@ -244,6 +244,8 @@ uploaded_bytes, done, failed, verified`). The file becomes `done` when all its p
   - `work_dir`, `work_dir_max_gb` (40), `min_free_gb` (15)
   - `concurrency` / `concurrency_auto`, `bandwidth_limit_mbps`
   - `expected_domain` (studentrelief.ca)
+- kv `avg_upload_bps`: slow-moving average upload speed (saved every 2 min while uploading),
+  used by the time-left estimate when the live speed is 0 (waiting, pacing, restarted).
 
 ### Environment variables
 
@@ -365,6 +367,28 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 9. Optional: a menu-bar status item for the Mac app.
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-18 ~16:00 (build session).** Overall time-left estimate, and a step-card badge fix.
+  - `uploader.time_left()` (called in `app.build_state`, key `time_left`) takes the slowest of
+    three things:
+    - connection speed: remaining bytes ÷ live speed, or `avg_upload_bps` when not uploading;
+    - large-video pace: `big_remaining_bytes` (remaining files of 1 GB or more, from
+      `reports.summary()["big_remaining"]`) ÷ `BigVideoPace.rate_gb()`;
+    - Google's daily request limit: about files + bytes/chunk + files/50 requests, against
+      today's remaining quota, then the full limit each day after the midnight-Pacific reset.
+  - It returns `seconds`, `finish_at`, `by` (speed | pace | quota), `rate_gb_per_hour` and
+    `google_pause`. A pause Google is imposing now has no known end, so the screen adds
+    "Add however long Google's current pause lasts" instead of guessing.
+  - UI: `leftText()` in app.js, shown in the simple view's hint (every phase, including the
+    waiting-for-Google card) and in the detailed big-progress line. It replaces "left at this
+    speed", which ignored the delays.
+  - Note: for ~300k+ small files, the daily request limit (10,000/day) is the long pole: about
+    30+ days. The estimate shows this honestly.
+  - Step cards: the round number badge now sits absolutely in a fixed 68 px left column
+    (9497578). The tester's Windows Chrome showed the badge over the text and I couldn't
+    reproduce it; ask the tester to confirm it's fixed and give their Chrome version, zoom,
+    font size and extensions (e.g. Dark Reader).
+  - Test: test_fidelity::test_time_left_counts_speed_pace_and_daily_limit.
 
 - **2026-12-18 ~14:00 (build session).** The concurrent-write limit cleared at 13:06 after
   218 min.

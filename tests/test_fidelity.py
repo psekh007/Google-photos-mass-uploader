@@ -300,6 +300,27 @@ def test_big_video_pace_learns(db):
     assert pace.rate_gb() == pace.MIN_GB + pace.STEP_GB
 
 
+def test_time_left_counts_speed_pace_and_daily_limit(db):
+    now = 1_000_000.0
+    quota = {"remaining": 9_000, "limit": 10_000, "resets_at": "1970-01-12T22:00:00+00:00"}
+    prog = {"remaining_files": 100, "remaining_bytes": int(100e9), "big_remaining_bytes": 0, "done": False}
+    up = {"phase": "uploading", "speed_bps": 10e6, "avg_bps": 10e6}
+    t = uploader.time_left(db, prog, quota, up, now=now)
+    assert t["by"] == "speed" and t["seconds"] == 10_000  # 100 GB at 10 MB/s
+    # 80 GB of it is large videos, added at 2 GB per hour: that is slower than the connection.
+    db.set_kv("big_video_gb_per_hour", 2.0)
+    t = uploader.time_left(db, {**prog, "big_remaining_bytes": int(80e9)}, quota, up, now=now)
+    assert t["by"] == "pace" and t["seconds"] == 40 * 3600 and t["rate_gb_per_hour"] == 2.0
+    # While Google pauses, the speed is 0: the remembered average is used and the pause is flagged.
+    t = uploader.time_left(db, prog, quota, {"phase": "waiting_google", "speed_bps": 0, "avg_bps": 10e6}, now=now)
+    assert t["by"] == "speed" and t["seconds"] == 10_000 and t["google_pause"]
+    # 300,000 small photos need about 30 days of Google's daily request limit.
+    many = {"remaining_files": 300_000, "remaining_bytes": int(300e9), "big_remaining_bytes": 0, "done": False}
+    t = uploader.time_left(db, many, quota, up, now=now)
+    assert t["by"] == "quota" and 29 * 86400 < t["seconds"] < 33 * 86400
+    assert uploader.time_left(db, {**prog, "done": True}, quota, up, now=now) is None
+
+
 def test_concurrent_write_limit_explains_itself(db, fake, tmp_path, monkeypatch):
     from photomover.photos_api import ApiError
 

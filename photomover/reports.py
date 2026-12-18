@@ -57,11 +57,13 @@ def summary(db: Database) -> dict[str, Any]:
     by_status: dict[str, dict[str, int]] = {}
     kinds: dict[str, dict[str, int]] = {}
     total_n = total_b = media_n = media_b = pending = excl_n = excl_b = missing = 0
+    big_n = big_b = 0  # still to go and 1 GB or more: Google adds these at a limited pace
     countable = {"ready", "queued", "uploading", "uploaded_bytes", "done", "verified", "failed"}
     for r in db.query(
         "SELECT f.status, f.media_kind, f.is_excluded, f.missing, (f.analyzed_at IS NULL) AS pend, "
+        "(f.size >= 1000000000) AS big, "
         f"COUNT(*) n, COALESCE(SUM(f.size),0) b FROM {_JOIN} WHERE s.enabled=1 "
-        "GROUP BY f.status, f.media_kind, f.is_excluded, f.missing, pend"
+        "GROUP BY f.status, f.media_kind, f.is_excluded, f.missing, pend, big"
     ):
         n, b = int(r["n"]), int(r["b"])
         if r["missing"]:
@@ -73,6 +75,9 @@ def summary(db: Database) -> dict[str, Any]:
             continue
         total_n += n
         total_b += b
+        if r["big"] and r["status"] in REMAINING_STATES + ("needs_fix",):
+            big_n += n
+            big_b += b
         st = by_status.setdefault(r["status"], {"count": 0, "bytes": 0})
         st["count"] += n
         st["bytes"] += b
@@ -135,6 +140,7 @@ def summary(db: Database) -> dict[str, Any]:
         "wont_upload": wont,
         "will_fix": will_fix,
         "needs_fix": agg(("needs_fix",)),
+        "big_remaining": {"count": big_n, "bytes": big_b},
         "by_reason": by_reason,
         "flags": {k: {"count": v, "label": FLAGS.get(k, k)} for k, v in flag_counts.items()},
         "analysis_pending": pending,
