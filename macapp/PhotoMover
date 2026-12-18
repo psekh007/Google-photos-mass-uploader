@@ -5,84 +5,167 @@
 # stops an upload; only Quit inside Photo Mover does.
 #   PhotoMover           open Photo Mover (normal start, from Finder/Dock)
 #   PhotoMover --login   started at login: continue an interrupted upload, show no window
-APP="$(cd -- "$(dirname -- "$0")/../.." && pwd -P)"
-APP_DIR="$APP/Contents/Resources/app"
-export PHOTOMOVER_APP_BUNDLE="$APP"
-export PM_NO_PAUSE=1
-OUT="$HOME/PhotoMover/logs/app-start.log"
-mkdir -p "$HOME/PhotoMover/logs"
+#
+# Everything is inside main(), which is called on the last line: bash then reads the whole file
+# before running any of it. (Bash normally reads a script bit by bit as it runs. Right after
+# "Open Anyway" macOS can swap the app's temporary location while this file is being read, and a
+# half-read script failed silently with "command not found", exit 127.)
+# Each step is written to ~/PhotoMover/logs/app-launch.log, so a failed start can be traced.
 
-dialog() {  # message, [buttons]
-    /usr/bin/osascript - "$1" <<'OSA' >/dev/null 2>&1
+main() {
+    local LOGDIR="$HOME/PhotoMover/logs"
+    mkdir -p "$LOGDIR" 2>/dev/null
+    LOG="$LOGDIR/app-launch.log"
+    if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 200000 ]; then
+        tail -n 400 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+    fi
+    log "---- start (pid $$) args: $* ----"
+
+    # Where is this app? Retry for a few seconds: just after "Open Anyway" macOS may still be
+    # setting up the temporary place it runs downloaded apps from.
+    local SELF="$0" APP="" APP_DIR="" try
+    case "$SELF" in /*) ;; *) SELF="$PWD/$SELF" ;; esac
+    for try in 1 2 3 4 5 6 7 8; do
+        APP="$(cd -- "$(dirname -- "$SELF")/../.." 2>>"$LOG" && pwd -P)"
+        [ -n "$APP" ] || APP="${SELF%/Contents/MacOS/*}"
+        APP_DIR="$APP/Contents/Resources/app"
+        [ -r "$APP_DIR/Photo Mover.command" ] && break
+        log "app files not readable yet at '$APP' (try $try); waiting"
+        sleep 1
+    done
+    log "app: $APP"
+    if [ ! -r "$APP_DIR/Photo Mover.command" ]; then
+        dialog "Photo Mover could not read its own files. Please open it again. If this keeps happening, move Photo Mover into your Applications folder in Finder and open it from there."
+        log "giving up: app files not readable"
+        return 1
+    fi
+    export PHOTOMOVER_APP_BUNDLE="$APP"
+    export PM_NO_PAUSE=1
+
+    # Not in a proper place yet (still in a temporary place where macOS runs downloaded apps, or on
+    # a USB stick or drive): offer to put Photo Mover into Applications and open it from there.
+    case "$APP" in
+        */AppTranslocation/*|/Volumes/*)
+            move_to_applications "$APP"
+            return $? ;;
+    esac
+
+    local MODE="--app-window"
+    [ "$1" = "--login" ] && MODE="--app-login"
+
+    if [ "$MODE" = "--app-window" ] && [ ! -d "$HOME/PhotoMover/venv" ]; then
+        # First start: setup takes a few minutes and has no window yet.
+        notify "Setting up Photo Mover for the first time. This takes a few minutes; its window opens by itself."
+    fi
+
+    local OUT="$LOGDIR/app-start.log" status
+    log "starting launcher ($MODE)"
+    bash "$APP_DIR/Photo Mover.command" "$MODE" > "$OUT" 2>&1
+    status=$?
+    log "launcher finished: exit $status"
+    if [ $status -ne 0 ] && [ "$MODE" = "--app-window" ]; then
+        local msg
+        msg="$(grep -v '^ *$' "$OUT" | grep -v '^===' | tail -n 6)"
+        dialog "Photo Mover could not start.
+
+$msg
+
+Details are in the PhotoMover folder in your home folder (logs)."
+    fi
+    return $status
+}
+
+move_to_applications() {  # app path
+    local APP="$1" TARGET="/Applications/Photo Mover.app" q b answer
+    log "running from a temporary place or a drive; target $TARGET"
+    if pgrep -f "photomover --background" >/dev/null 2>&1; then
+        log "already running"
+        dialog "Photo Mover is already running. Open it from your Applications folder or the Dock."
+        return 0
+    fi
+    if [ -d "$TARGET" ] && [ "$(ver "$TARGET")" = "$(ver "$APP")" ]; then
+        log "same version ($(ver "$APP")) already in Applications: opening that one"
+    else
+        if [ -d "$TARGET" ]; then
+            q="A different version of Photo Mover is in your Applications folder. Replace it with this one? (Your progress is kept.)"
+            b="Replace"
+        else
+            q="Photo Mover needs to be in your Applications folder. Put it there now and open it?"
+            b="Move to Applications"
+        fi
+        answer="$(ask "$q" "Not now" "$b")"
+        if [ -z "$answer" ]; then
+            log "the question box did not appear; trying again in 2 s"
+            sleep 2
+            answer="$(ask "$q" "Not now" "$b")"
+        fi
+        if [ -z "$answer" ]; then
+            # The person opened the app on purpose; putting it into Applications is harmless.
+            log "the question box failed twice: moving without asking"
+            notify "Putting Photo Mover into your Applications folder and opening it."
+            answer="$b"
+        fi
+        log "answer: $answer"
+        [ "$answer" = "$b" ] || return 0
+        rm -rf "$TARGET.new"
+        if ! ditto "$APP" "$TARGET.new" 2>>"$LOG"; then
+            log "could not copy into /Applications; trying ~/Applications"
+            TARGET="$HOME/Applications/Photo Mover.app"
+            mkdir -p "$HOME/Applications"
+            rm -rf "$TARGET.new"
+            if ! ditto "$APP" "$TARGET.new" 2>>"$LOG"; then
+                log "copy failed"
+                dialog "Photo Mover could not copy itself into Applications. Please drag it into your Applications folder in Finder, then open it from there."
+                return 1
+            fi
+        fi
+        rm -rf "$TARGET" 2>>"$LOG"
+        if ! mv "$TARGET.new" "$TARGET" 2>>"$LOG"; then
+            log "could not put the copy in place"
+            dialog "Photo Mover could not copy itself into Applications. Please drag it into your Applications folder in Finder, then open it from there."
+            return 1
+        fi
+        log "copied to $TARGET"
+    fi
+    # The person already allowed this app (Open Anyway), so its copy needn't be blocked again.
+    xattr -dr com.apple.quarantine "$TARGET" 2>>"$LOG"
+    if open "$TARGET" 2>>"$LOG"; then
+        log "opened $TARGET"
+        return 0
+    fi
+    log "open failed"
+    dialog "Photo Mover is now in your Applications folder. Please open it from there."
+    return 1
+}
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null; }
+
+ver() { cat "$1/Contents/Resources/app/VERSION" 2>/dev/null; }
+
+notify() {
+    /usr/bin/osascript - "$1" <<'OSA' >/dev/null 2>>"$LOG"
+on run argv
+    display notification (item 1 of argv) with title "Photo Mover"
+end run
+OSA
+}
+
+dialog() {  # message
+    /usr/bin/osascript - "$1" <<'OSA' >/dev/null 2>>"$LOG" || log "dialog failed: $1"
 on run argv
     display dialog (item 1 of argv) with title "Photo Mover" buttons {"OK"} default button 1 with icon caution
 end run
 OSA
 }
 
-ask() {  # message, cancel button, OK button -> prints the button clicked
-    /usr/bin/osascript - "$1" "$2" "$3" <<'OSA' 2>/dev/null
+ask() {  # message, cancel button, OK button -> prints the button clicked (nothing if it failed)
+    /usr/bin/osascript - "$1" "$2" "$3" <<'OSA' 2>>"$LOG"
 on run argv
+    activate
     set r to display dialog (item 1 of argv) with title "Photo Mover" buttons {item 2 of argv, item 3 of argv} default button 2 with icon note
     return button returned of r
 end run
 OSA
 }
 
-# Not in a proper place yet (still in a temporary place where macOS runs downloaded apps, or on a
-# USB stick or drive): offer to put Photo Mover into Applications and open it from there.
-case "$APP" in
-    */AppTranslocation/*|/Volumes/*)
-        TARGET="/Applications/Photo Mover.app"
-        if pgrep -f "photomover --background" >/dev/null 2>&1; then
-            dialog "Photo Mover is already running. Open it from your Applications folder or the Dock."
-            exit 0
-        fi
-        ver() { cat "$1/Contents/Resources/app/VERSION" 2>/dev/null; }
-        if [ -d "$TARGET" ] && [ "$(ver "$TARGET")" = "$(ver "$APP")" ]; then
-            :  # the same Photo Mover is already in Applications: just open that one
-        else
-            if [ -d "$TARGET" ]; then
-                q="A different version of Photo Mover is in your Applications folder. Replace it with this one? (Your progress is kept.)"
-                b="Replace"
-            else
-                q="Photo Mover needs to be in your Applications folder. Put it there now and open it?"
-                b="Move to Applications"
-            fi
-            [ "$(ask "$q" "Not now" "$b")" = "$b" ] || exit 0
-            rm -rf "$TARGET.new"
-            if ! ditto "$APP" "$TARGET.new" 2>/dev/null; then
-                TARGET="$HOME/Applications/Photo Mover.app"
-                mkdir -p "$HOME/Applications"
-                rm -rf "$TARGET.new"
-                ditto "$APP" "$TARGET.new" 2>/dev/null || {
-                    dialog "Photo Mover could not copy itself into Applications. Please drag it into your Applications folder in Finder, then open it from there."
-                    exit 1; }
-            fi
-            rm -rf "$TARGET" && mv "$TARGET.new" "$TARGET"
-        fi
-        # The person already allowed this app (Open Anyway), so its copy needn't be blocked again.
-        xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
-        open "$TARGET"
-        exit 0 ;;
-esac
-
-MODE="--app-window"
-[ "$1" = "--login" ] && MODE="--app-login"
-
-if [ "$MODE" = "--app-window" ] && [ ! -d "$HOME/PhotoMover/venv" ]; then
-    # First start: setup takes a few minutes and has no window yet.
-    /usr/bin/osascript -e 'display notification "Setting up Photo Mover for the first time. This takes a few minutes; its window opens by itself." with title "Photo Mover"' >/dev/null 2>&1
-fi
-
-bash "$APP_DIR/Photo Mover.command" "$MODE" > "$OUT" 2>&1
-status=$?
-if [ $status -ne 0 ] && [ "$MODE" = "--app-window" ]; then
-    msg="$(grep -v '^ *$' "$OUT" | grep -v '^===' | tail -n 6)"
-    dialog "Photo Mover could not start.
-
-$msg
-
-Details are in the PhotoMover folder in your home folder (logs)."
-fi
-exit $status
+main "$@"; exit $?
