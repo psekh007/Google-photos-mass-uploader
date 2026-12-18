@@ -258,3 +258,37 @@ def test_long_album_add_limit_is_shown_and_logged(db, fake, tmp_path, monkeypatc
     assert "next try at" in shown[0][1]
     assert any("Google is limiting new items (HTTP 429" in r.getMessage() for r in caplog.records)
     assert db.scalar("SELECT COUNT(*) FROM events WHERE kind='google_limit_over'") == 1
+
+
+def test_big_videos_are_added_one_per_request_with_a_gap(db, fake, tmp_path, monkeypatch):
+    """Windows test: one batchCreate with 5 large videos (~25 GB) set off Google's per-user
+    'concurrent write request' limit for hours. Big items now go one per request, spaced out."""
+    sleeps = []
+    monkeypatch.setattr(uploader.Uploader, "_create_sleep", lambda self, s: sleeps.append(s))
+    monkeypatch.setattr(uploader, "BIG_CREATE_BYTES", 1)  # every test file counts as big
+    batches = []
+    a, c, _ = _setup(db, fake, tmp_path, per=3)
+    orig = c.batch_create
+
+    def spy(items, album_id=None):
+        batches.append(len(items))
+        return orig(items, album_id)
+
+    monkeypatch.setattr(c, "batch_create", spy)
+    still, *_ = _run(db, c, a)
+    assert not still and _counts(db).get("done") == 3
+    assert batches and all(n == 1 for n in batches), batches
+    assert sleeps.count(uploader.BIG_CREATE_GAP_S) >= 2
+
+
+def test_concurrent_write_limit_explains_itself(db, fake, tmp_path, monkeypatch):
+    from photomover.photos_api import ApiError
+
+    monkeypatch.setattr(uploader.Uploader, "_create_sleep", lambda self, s: None)
+    a, c, _ = _setup(db, fake, tmp_path, per=1)
+    up = uploader.Uploader(db, c, a, keep_awake=False)
+    up._create_rate_wait = 300.0
+    up._create_error(ApiError("rate", "Quota exceeded for quota 'concurrent write request' of service "
+                              "'photoslibrary.googleapis.com'.", 429, None, "RESOURCE_EXHAUSTED"))
+    assert up.phase == "waiting_google"
+    assert "still busy with earlier uploads" in up.message and "next try at" in up.message

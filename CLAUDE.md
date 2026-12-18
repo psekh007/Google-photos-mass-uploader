@@ -81,7 +81,7 @@ secrets, personal email addresses, the OAuth client JSON, tokens, ledgers or log
 
 *Last updated: 2026-12-18, commit after 029083b.*
 
-**Works and is tested.** 475 automated tests (all passing), plus Playwright end-to-end runs of the UI
+**Works and is tested.** 477 automated tests (all passing), plus Playwright end-to-end runs of the UI
 against the fake Google.
 
 - Scanning a drive: fast listing, then a deep pass with dates, dimensions and fingerprints.
@@ -365,6 +365,22 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 9. Optional: a menu-bar status item for the Mac app.
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-18, after the concurrent-write finding (build session).** The trigger was ONE
+  batchCreate at 02:07:34 holding 5 large videos (about 24.5 GB). The first 429 came 77 s
+  later. An earlier create with 2 pieces (11.6 GB) did not trigger it. Changes:
+  - Items of 1 GB or more (`BIG_CREATE_BYTES`) go one per batchCreate, with
+    `BIG_CREATE_GAP_S` (60 s) after each.
+  - A batch that gets a 429 goes to the BACK of the create queue, so one stuck item can't
+    block the rest. Each 429 log line names the batch's items (kind, id, size), which tells us
+    whether one particular item is the problem.
+  - The screen says "Google is still busy with earlier uploads…" for concurrent-write 429s.
+  - The start of the limit is kept in kv `google_limit_since`, so the "for N min so far" text
+    stays right after restarts. It is cleared when a create succeeds.
+
+  The user said most of the videos play. Open idea from the tester: parts 3 and 4 of file
+  317 carry an old HTTP 502 error. If the log shows the 429s are always on those, re-upload
+  them for new tokens. Not done yet, because the data comes first.
 
 - **2026-12-18 morning (build session).** The 429 is now identified. The 6eecccb log line read:
   "RESOURCE_EXHAUSTED: Quota exceeded for quota 'concurrent write request' of service

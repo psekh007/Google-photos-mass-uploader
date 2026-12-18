@@ -149,6 +149,7 @@ class Uploader:
         self._skip: set[tuple[str, int]] = set()
         self._create_fail_streak = 0
         self._create_rate_wait = 0.0
+        self._last_batch: list[Unit] = []  # the batch being sent (named in rate-limit log lines)
         self._create_rate_since = 0.0  # when the current run of "too many requests" on creates began
         self._outage: list[tuple[float, Any]] = []
         self._outage_wait = 0.0
@@ -1372,9 +1373,15 @@ class Uploader:
                 if not cand:
                     return
                 album = cand[0].album_id
-                batch = [u for u in cand if u.album_id == album][: config.BATCH_CREATE_MAX_ITEMS]
+                same = [u for u in cand if u.album_id == album]
+                # A very large video goes alone: one batch with ~25 GB of video (5 items) set off
+                # Google's per-user "concurrent write request" limit for hours (Windows test).
+                big = [u for u in same if u.size >= BIG_CREATE_BYTES]
+                small = [u for u in same if u.size < BIG_CREATE_BYTES]
+                batch = small[: config.BATCH_CREATE_MAX_ITEMS] if small else big[:1]
                 for u in batch:
                     self._create_q.remove(u)
+                self._last_batch = list(batch)
             try:
                 ok = self._create_batch(album, batch)
             except Exception as e:
@@ -1385,6 +1392,8 @@ class Uploader:
                 return
             if not ok:
                 return
+            if any(u.size >= BIG_CREATE_BYTES for u in batch):
+                self._create_sleep(BIG_CREATE_GAP_S)  # let Google take in a big video before the next write
 
     def _album_google_id(self, album_id: int | None) -> str | None:
         if album_id is None or self.settings.get("album_mode") == "flat":
@@ -1478,7 +1487,13 @@ class Uploader:
                 self._fail_attempt(u, f"Google could not add the item: {e}", reason="rejected_by_google",
                                    cap=REJECT_TRIES)
                 return True
-            self._put_back(batch)
+            if e.kind == "rate":
+                # To the back of the line: the next try sends other items, so one item Google is
+                # stuck on can never hold up everything else (and the log shows which one it is).
+                with self._lock:
+                    self._create_q.extend(batch)
+            else:
+                self._put_back(batch)
             self._create_error(e)
             return False
         except (QuotaExhausted, AuthError) as e:
@@ -1486,9 +1501,11 @@ class Uploader:
             self._create_error(e)
             return False
         self._create_fail_streak = 0
-        if self._create_rate_since:
+        if self._create_rate_since or self.db.get_kv("google_limit_since"):
+            began = float(self.db.get_kv("google_limit_since") or time.time())
             self.db.event("google_limit_over", "Google accepts new photos again after "
-                          f"{int((time.monotonic() - self._create_rate_since) // 60)} min of limits")
+                          f"{int((time.time() - began) // 60)} min of limits")
+            self.db.set_kv("google_limit_since", None)
         self._create_rate_wait = 0.0
         self._create_rate_since = 0.0
         done_entries = []
@@ -1609,17 +1626,24 @@ class Uploader:
                 self._create_rate_wait = wait
                 if not self._create_rate_since:
                     self._create_rate_since = time.monotonic()
+                    if not self.db.get_kv("google_limit_since"):  # kept across restarts
+                        self.db.set_kv("google_limit_since", time.time())
                 # Everything Google said, so a long limit can be understood from the log.
-                log.warning("Google is limiting new items (HTTP %s, %s: %s); next try in %ds",
-                            e.status, e.detail or "no details", e.args[0][:300], wait)
+                log.warning("Google is limiting new items (HTTP %s, %s: %s); next try in %ds; batch: %s",
+                            e.status, e.detail or "no details", e.args[0][:300], wait,
+                            ", ".join(f"{u.kind} {u.id} ({u.size / 1e9:.2f} GB)" for u in self._last_batch))
+                busy = "concurrent write" in f"{e.args[0]} {e.detail}".lower()
                 if wait >= CREATE_RATE_SHOW:
                     # Persistent: say so on screen, and stop sending more bytes meanwhile (their upload
                     # tokens would only age). Items already uploaded stay queued and are added later.
                     at = dt.datetime.now().astimezone() + dt.timedelta(seconds=wait)
-                    mins = int((time.monotonic() - self._create_rate_since) // 60)
-                    self._wait("google", wait, "Google is limiting how fast new photos can be added "
-                               f"(for {mins} min so far). Nothing is lost; next try at {at:%H:%M}.",
-                               resume_at=at.isoformat())
+                    began = float(self.db.get_kv("google_limit_since") or time.time())
+                    mins = int((time.time() - began) // 60)
+                    why = ("Google is still busy with earlier uploads (very large videos can keep it busy for "
+                           "hours) and is not accepting new photos yet" if busy else
+                           "Google is limiting how fast new photos can be added")
+                    self._wait("google", wait, f"{why} (for {mins} min so far). Nothing is lost; next try "
+                               f"at {at:%H:%M}.", resume_at=at.isoformat())
                 self._create_sleep(wait)
                 return
             self._create_rate_wait = 0.0
@@ -1791,6 +1815,9 @@ _piece_lock = threading.Lock()
 # "Too many requests" when adding items: wait 30 s, doubling to at most 10 min (Google asks for
 # at least 30 s). From 2 min on, the wait is shown on screen and no more bytes are sent meanwhile.
 CREATE_RATE_MIN, CREATE_RATE_MAX, CREATE_RATE_SHOW = 30.0, 600.0, 120.0
+# Items this large are added to the library one per request, with a pause after each.
+BIG_CREATE_BYTES = 1_000_000_000
+BIG_CREATE_GAP_S = 60.0
 
 
 def _piece_ok(path: Any, size: Any) -> bool:
