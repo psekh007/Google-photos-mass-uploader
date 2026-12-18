@@ -145,8 +145,10 @@ Photo Mover.command   Launcher (macOS Terminal and WSL). Installs uv/Python/tool
                       none (background + browser; the Terminal window then closes itself),
                       or any CLI subcommand (doctor, selftest, ...).
 Check Setup.command   Runs `doctor` and `selftest` (support tool).
-macapp/PhotoMover     The .app's executable (bash). Refuses to run from /Volumes or
-                      AppTranslocation, then runs the launcher with --app-window.
+macapp/PhotoMover     The .app's executable (bash). When started from AppTranslocation or
+                      /Volumes it offers "Move to Applications" (ditto, clears quarantine,
+                      reopens; ~/Applications if /Applications isn't writable; same version
+                      already there → just opens it). Then runs the launcher with --app-window.
 macapp/build_app.py   Builds dist/Photo-Mover-mac.zip: the .app with the project inside
                       Contents/Resources/app, an icon drawn with Pillow, Info.plist
                       (LSUIElement), and READ ME FIRST.txt (from INSTALL-MAC.md).
@@ -370,6 +372,19 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 9. Optional: a menu-bar status item for the Mac app.
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-18 night (finishing session). Real-Mac findings (borrowed Mac, macOS 26.6.2,
+  Apple Silicon).**
+  - Part A (the test kit) **PASSED** on the real Mac: 7 ok, 1 warn (only 18 GB free).
+  - The zip entries were dated 1980, so the app sat at the bottom of a date-sorted
+    Applications folder. `_zip()` now stamps the current time.
+  - The "Please drag Photo Mover into Applications" dead end appeared (AppTranslocation).
+    The .app now offers "Move to Applications" itself and reopens from there (see the code
+    map). After the person chose Open Anyway, it clears quarantine on its own copy.
+  - The owner asked about fewer setup steps. Offered: deliver the app on a USB stick (no
+    Gatekeeper block); Apple Developer ID ($99/yr) to sign and notarize; a **private** build
+    with the client JSON bundled, so there's no "Choose key file" (must never be committed).
+    Awaiting the owner's answer.
 
 - **2026-12-18 late (finishing session). Mac test kit + remote Mac.**
   - `photomover/mactest.py` + `macapp/Run Mac Test.command` + `macapp/MAC-TEST-README.txt`.

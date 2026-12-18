@@ -20,19 +20,51 @@ end run
 OSA
 }
 
-case "$APP" in
-    /Volumes/*)
-        dialog "Please drag Photo Mover into your Applications folder first, then open it from there.
+ask() {  # message, cancel button, OK button -> prints the button clicked
+    /usr/bin/osascript - "$1" "$2" "$3" <<'OSA' 2>/dev/null
+on run argv
+    set r to display dialog (item 1 of argv) with title "Photo Mover" buttons {item 2 of argv, item 3 of argv} default button 2 with icon note
+    return button returned of r
+end run
+OSA
+}
 
-(It must not run from a USB stick or the photo drive, so that nothing is ever written to that drive.)"
-        exit 1 ;;
-esac
+# Not in a proper place yet (still in a temporary place where macOS runs downloaded apps, or on a
+# USB stick or drive): offer to put Photo Mover into Applications and open it from there.
 case "$APP" in
-    */AppTranslocation/*)
-        dialog "Please drag Photo Mover into your Applications folder, then open it from there.
-
-(macOS runs downloaded apps from a temporary place until they are moved.)"
-        exit 1 ;;
+    */AppTranslocation/*|/Volumes/*)
+        TARGET="/Applications/Photo Mover.app"
+        if pgrep -f "photomover --background" >/dev/null 2>&1; then
+            dialog "Photo Mover is already running. Open it from your Applications folder or the Dock."
+            exit 0
+        fi
+        ver() { cat "$1/Contents/Resources/app/VERSION" 2>/dev/null; }
+        if [ -d "$TARGET" ] && [ "$(ver "$TARGET")" = "$(ver "$APP")" ]; then
+            :  # the same Photo Mover is already in Applications: just open that one
+        else
+            if [ -d "$TARGET" ]; then
+                q="A different version of Photo Mover is in your Applications folder. Replace it with this one? (Your progress is kept.)"
+                b="Replace"
+            else
+                q="Photo Mover needs to be in your Applications folder. Put it there now and open it?"
+                b="Move to Applications"
+            fi
+            [ "$(ask "$q" "Not now" "$b")" = "$b" ] || exit 0
+            rm -rf "$TARGET.new"
+            if ! ditto "$APP" "$TARGET.new" 2>/dev/null; then
+                TARGET="$HOME/Applications/Photo Mover.app"
+                mkdir -p "$HOME/Applications"
+                rm -rf "$TARGET.new"
+                ditto "$APP" "$TARGET.new" 2>/dev/null || {
+                    dialog "Photo Mover could not copy itself into Applications. Please drag it into your Applications folder in Finder, then open it from there."
+                    exit 1; }
+            fi
+            rm -rf "$TARGET" && mv "$TARGET.new" "$TARGET"
+        fi
+        # The person already allowed this app (Open Anyway), so its copy needn't be blocked again.
+        xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
+        open "$TARGET"
+        exit 0 ;;
 esac
 
 MODE="--app-window"

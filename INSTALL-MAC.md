@@ -18,7 +18,8 @@ verify"*). This happens once:
 3. Scroll down to the line *"Photo Mover" was blocked…* and click **Open Anyway**.
 4. Enter the Mac's password if asked, then click **Open Anyway** again.
 
-From then on it opens normally.
+From then on it opens normally. If you opened it before moving it into Applications, Photo Mover
+offers to **Move to Applications** by itself: click that button.
 
 Tip: copying Photo Mover.app from a USB stick or drive (instead of downloading it) usually
 avoids this message altogether.
