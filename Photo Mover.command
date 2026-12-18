@@ -157,6 +157,16 @@ if [ $# -eq 0 ]; then
     if [ $status -eq 0 ]; then
         echo
         echo "This window can be closed now."
+        # In macOS Terminal, close this window by itself a moment after the script ends
+        # (only this window, found by its tty; never other Terminal windows).
+        if [ "$(uname)" = "Darwin" ] && [ "${TERM_PROGRAM:-}" = "Apple_Terminal" ]; then
+            my_tty=$(tty 2>/dev/null)
+            case "$my_tty" in
+                /dev/tty*)
+                    nohup sh -c "sleep 2; osascript -e 'tell application \"Terminal\" to close (every window whose tty of selected tab is \"$my_tty\")'" >/dev/null 2>&1 &
+                    ;;
+            esac
+        fi
         exit 0
     fi
     pause_and_exit $status
