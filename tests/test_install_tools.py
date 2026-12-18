@@ -120,12 +120,11 @@ def test_video_without_status_counts_as_present():
 
 
 def test_mac_test_kit_is_built_and_refuses_to_run_off_a_mac(tmp_path):
+    import subprocess
+    import sys
     import zipfile
 
     from photomover import mactest
-
-    import subprocess
-    import sys
 
     if sys.platform != "darwin":
         assert mactest.main(str(tmp_path / "out"), None) == 2  # only on a Mac
