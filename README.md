@@ -22,6 +22,13 @@ your photo drive can't be written to by accident.
 
 ---
 
+## The Mac app (recommended)
+**Photo Mover.app** (from `Photo-Mover-mac.zip`, built by `macapp/build_app.py` and by GitHub Actions
+on every change) is the easiest way: drag it to Applications and open it. See
+[INSTALL-MAC.md](INSTALL-MAC.md), including the one-time "Open Anyway" step. It has its own window,
+no Terminal. Closing the window never stops an upload; only Quit inside Photo Mover does. After a
+power cut or restart it continues by itself.
+
 ## Run it on a Mac (first time)
 
 1. Copy the whole `photo-mover` folder into your home folder, so it is `~/photo-mover`
