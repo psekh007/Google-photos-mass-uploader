@@ -174,3 +174,31 @@ def test_upload_was_interrupted(db):
     assert _upload_was_interrupted() is False
     db.set_kv(appm.UPLOAD_WANTED, "1")
     assert _upload_was_interrupted() is True
+
+
+def test_opening_again_while_the_last_one_is_still_stopping(tmp_path):
+    """Real-Mac finding: opening Photo Mover again during the seconds after Quit did nothing.
+    A start must wait for the stopping one to finish, then start afresh."""
+    home = tmp_path / "pmhome"
+    env = dict(os.environ, PHOTOMOVER_HOME=str(home), PHOTOMOVER_MEMORY_KEYRING="1", HOME=str(tmp_path))
+    env.pop("PHOTOMOVER_BACKGROUND_CHILD", None)
+    # A "stopping" Photo Mover: holds the single-instance lock for 3 s, no longer answers.
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, sys, time\n"
+         "from photomover import config\n"
+         "config.ensure_dirs(); f = open(config.lock_path(), 'a+')\n"
+         "fcntl.flock(f.fileno(), fcntl.LOCK_EX); print('held', flush=True); time.sleep(3)"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
+    assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+    t0 = time.monotonic()
+    r = subprocess.run([sys.executable, "-m", "photomover", "--background", "--no-browser"],
+                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=180)
+    holder.wait(timeout=10)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert time.monotonic() - t0 >= 2  # it waited for the old one
+    url = (home / "app.url").read_text().strip()
+    req = urllib.request.Request(url.split("/?")[0] + "/api/shutdown", data=b"{}",
+                                 headers={"X-PM-Token": url.split("t=")[1], "Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=10).read()
+    assert _wait(lambda: not (home / "app.url").exists(), 30), "new server did not quit"

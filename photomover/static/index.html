@@ -143,7 +143,7 @@
   <section class="screen" id="screen-setup">
     <h2>1. Google client file</h2>
     <p class="muted">Photo Mover needs a small file from Google Cloud (a “Desktop app” OAuth client) to be allowed to
-      upload. SETUP.md explains exactly how to make it (about 10 minutes, once).</p>
+      upload. <a href="/google-setup" target="_blank"><b>How to set up Google (step by step)</b></a> explains exactly how to make it (about 15 minutes, once).</p>
     <div class="list" id="client-status"></div>
     <div class="btns"><input type="file" id="client-file" accept=".json,application/json">
       <button class="b" id="btn-client-save">Use this file</button></div>
@@ -275,7 +275,7 @@
     <label class="opt"><input type="checkbox" data-set="night_full_speed"><span><b>Full speed at night</b> from
       <input type="text" data-set="night_start" class="tm"> to <input type="text" data-set="night_end" class="tm"></span></label>
     <label class="opt"><span class="lbl">Google requests per day</span><span><input type="number" data-set="daily_request_limit" min="100" style="width:110px">
-      <br><span class="muted small">10,000 unless Google approved a higher limit for your project (SETUP.md step 6).</span></span></label>
+      <br><span class="muted small">10,000 unless Google approved a higher limit for your project (<a href="/google-setup#s6" target="_blank">How to set up Google, step 6</a>).</span></span></label>
     <label class="opt"><span class="lbl">Tries per file</span><span><input type="number" data-set="max_attempts" min="1" max="50" style="width:70px"></span></label>
 
     <h2>Fixes</h2>
@@ -330,6 +330,10 @@
 
   <!-- ============================================================ HELP -->
   <section class="screen" id="screen-help">
+    <h2>Google setup guide</h2>
+    <p class="muted">Step by step: create the Google project, turn on the Photos API and download the key file.
+      <a href="/google-setup" target="_blank"><b>Open How to set up Google</b></a></p>
+
     <h2>Check my setup</h2>
     <p class="muted">Checks Python, packages, tools, disk space, the progress database, drive access and macOS
       permissions — and says exactly how to fix anything that's wrong.</p>

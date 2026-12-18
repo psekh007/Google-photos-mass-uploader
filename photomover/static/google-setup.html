@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photo Mover: set up Google (one time)</title>
+<style>
+  :root { color-scheme: light dark; --b: #1a73e8; --muted: #666; --box: #f3f6fb; --warn: #fff4e5; --line: #dde3ea; }
+  @media (prefers-color-scheme: dark) { :root { --muted: #aaa; --box: #1f2630; --warn: #3a2c16; --line: #39424d; --b: #8ab4f8; } }
+  body { font: 17px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 820px;
+         margin: 0 auto; padding: 24px 20px 80px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 22px; margin: 40px 0 8px; padding-top: 16px; border-top: 1px solid var(--line); }
+  h3 { font-size: 18px; margin: 22px 0 6px; }
+  a { color: var(--b); }
+  .muted { color: var(--muted); }
+  .box { background: var(--box); border-radius: 10px; padding: 12px 16px; margin: 14px 0; }
+  .warn { background: var(--warn); border-radius: 10px; padding: 12px 16px; margin: 14px 0; }
+  ol > li { margin: 8px 0; }
+  code, pre { font: 15px ui-monospace, Menlo, Consolas, monospace; }
+  pre { background: var(--box); border-radius: 8px; padding: 10px 12px; overflow-x: auto; margin: 6px 0; }
+  .tag { display: inline-block; font-size: 13px; font-weight: 600; border-radius: 6px; padding: 1px 8px; margin-right: 6px;
+         border: 1px solid var(--line); }
+  button.copy { font: inherit; font-size: 14px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line);
+                background: transparent; color: inherit; cursor: pointer; }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; }
+  td, th { border: 1px solid var(--line); padding: 8px; vertical-align: top; text-align: left; }
+  label.done { display: block; margin-top: 10px; font-size: 15px; color: var(--muted); }
+  nav ol { columns: 2; font-size: 15px; }
+  @media (max-width: 600px) { nav ol { columns: 1; } }
+</style>
+</head>
+<body>
+<h1>Set up Google for Photo Mover</h1>
+<p class="muted">One time, about 15–20 minutes. You do this on the computer that will run Photo Mover,
+in a web browser (Chrome or Safari). Keep this page open next to the browser and tick each step as you go.</p>
+
+<div class="box">
+<b>What you are making:</b> a small "key file" (a <code>.json</code> file) that lets Photo Mover upload
+into <b>this person's own</b> Google Photos. Nothing goes through anyone else's servers. The key file only
+allows <b>adding</b> photos and albums: Photo Mover can't see the rest of the library and can't delete anything.
+</div>
+
+<h2 id="before">Before you start: which kind of Google account?</h2>
+<p>In the browser, sign in to Google with the account whose Google Photos should receive the pictures
+(top-right corner of <a href="https://myaccount.google.com" target="_blank">myaccount.google.com</a> shows who is signed in).
+If several accounts are signed in, sign out of the others first: it avoids creating things in the wrong account.</p>
+<ul>
+  <li><span class="tag">Personal</span> The address ends in <b>@gmail.com</b> (or it's a personal account
+    with another address). Follow the steps marked <b>Personal</b>.</li>
+  <li><span class="tag">Workspace</span> A work or organization address run by Google Workspace (for example
+    <i>name@yourcharity.org</i>). Follow the steps marked <b>Workspace</b>. You need to be the Workspace admin, or have the admin nearby.</li>
+</ul>
+
+<nav><b>Steps</b>
+<ol>
+  <li><a href="#s1">Create a Google Cloud project</a></li>
+  <li><a href="#s2">Turn on the Photos API</a></li>
+  <li><a href="#s3">Set up the sign-in screen</a></li>
+  <li><a href="#s4">Create and download the key file</a></li>
+  <li><a href="#s5">Workspace only: make sure Google Photos is on</a></li>
+  <li><a href="#s6">Optional: ask for a higher daily limit</a></li>
+  <li><a href="#s7">Give the key file to Photo Mover and sign in</a></li>
+  <li><a href="#trouble">If something goes wrong</a></li>
+</ol></nav>
+
+<h2 id="s1">Step 1. Create a Google Cloud project</h2>
+<ol>
+  <li>Open <a href="https://console.cloud.google.com/projectcreate" target="_blank">console.cloud.google.com/projectcreate</a>.
+    The first time, Google asks for a country and to accept its terms: do that. It's free; no card is needed.
+    (If it offers a "free trial" with a card, you can skip or close that: Photo Mover doesn't need it.)</li>
+  <li><b>Project name:</b> <code>Photo Mover</code></li>
+  <li><span class="tag">Workspace</span> <b>Organization</b> must be your organization's domain (this is what
+    allows "Internal" in step 3). <span class="tag">Personal</span> leave it as "No organization".</li>
+  <li>Click <b>Create</b>, wait a few seconds. At the top of the page, the project picker must show
+    <b>Photo Mover</b>. If it doesn't, click the picker and choose it. Every following step happens in this project.</li>
+</ol>
+<label class="done"><input type="checkbox"> Done</label>
+
+<h2 id="s2">Step 2. Turn on the Photos API</h2>
+<ol>
+  <li>Open <a href="https://console.cloud.google.com/apis/library/photoslibrary.googleapis.com" target="_blank">the Photos Library API page</a>
+    and click <b>Enable</b>. (Check the project picker still says Photo Mover.)</li>
+  <li><i>Optional:</i> open <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank">the Google Drive API page</a>
+    and click <b>Enable</b>. It's only used to show how much Google storage is free. If you skip it,
+    Photo Mover just says "Couldn't check Google storage", which is harmless.</li>
+</ol>
+<label class="done"><input type="checkbox"> Done</label>
+
+<h2 id="s3">Step 3. Set up the sign-in screen</h2>
+<ol>
+  <li>Open <a href="https://console.cloud.google.com/auth/overview" target="_blank">console.cloud.google.com/auth/overview</a>
+    ("Google Auth Platform") and click <b>Get started</b>.</li>
+  <li><b>App name:</b> <code>Photo Mover</code>. <b>User support email:</b> choose the account's own address. Click <b>Next</b>.</li>
+  <li><b>Audience:</b>
+    <ul>
+      <li><span class="tag">Workspace</span> choose <b>Internal</b>. If Internal is greyed out, the project isn't
+        inside your organization: go back to step 1 and create it with the right Organization.</li>
+      <li><span class="tag">Personal</span> choose <b>External</b> (the only choice for personal accounts).</li>
+    </ul>
+    Click <b>Next</b>.</li>
+  <li><b>Contact information:</b> the account's own address. <b>Next</b>, tick the agreement, <b>Create</b>.</li>
+</ol>
+
+<h3>3b. <span class="tag">Personal</span> only: publish the app (important)</h3>
+<div class="warn">
+If you skip this, Google signs Photo Mover out after <b>7 days</b> and the upload, which takes weeks, stops
+until someone signs in again.
+</div>
+<ol>
+  <li>Open <a href="https://console.cloud.google.com/auth/audience" target="_blank">console.cloud.google.com/auth/audience</a> (the "Audience" page).</li>
+  <li>Under <b>Publishing status</b> ("Testing"), click <b>Publish app</b>, then <b>Confirm</b>.
+    The status changes to <b>In production</b>.</li>
+  <li>You do <b>not</b> need Google's "verification". It's only for apps used by the public. Because of that,
+    Google shows a warning when you sign in (step 7): that is expected for your own app.</li>
+  <li><i>Only if Google refuses to publish:</i> on the same page, under <b>Test users</b>, click
+    <b>Add users</b> and add the account's address. That works, but you will need to sign in again every 7 days
+    (Photo Mover then shows "Sign in to continue" and carries on after you do).</li>
+</ol>
+
+<h3>3c. Choose what Photo Mover may do</h3>
+<ol>
+  <li>Open <a href="https://console.cloud.google.com/auth/scopes" target="_blank">console.cloud.google.com/auth/scopes</a> ("Data access").</li>
+  <li>Click <b>Add or remove scopes</b>. Scroll to <b>Manually add scopes</b>, paste the lines below,
+    click <b>Add to table</b>, then <b>Update</b>, and finally <b>Save</b> at the bottom of the page.
+    <pre id="scopes">https://www.googleapis.com/auth/photoslibrary.appendonly
+https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata
+https://www.googleapis.com/auth/photoslibrary.edit.appcreateddata
+https://www.googleapis.com/auth/drive.metadata.readonly</pre>
+    <button class="copy" data-copy="scopes">Copy these lines</button>
+    <span class="muted small">(The last line is optional: it only reads how much storage is free.)</span></li>
+</ol>
+<p class="muted">What these allow: add photos and albums, and read or edit <b>only what Photo Mover itself uploaded</b>.
+There is no permission to delete anything.</p>
+<label class="done"><input type="checkbox"> Done</label>
+
+<h2 id="s4">Step 4. Create and download the key file</h2>
+<ol>
+  <li>Open <a href="https://console.cloud.google.com/auth/clients" target="_blank">console.cloud.google.com/auth/clients</a>
+    and click <b>Create client</b>.</li>
+  <li><b>Application type:</b> <b>Desktop app</b> (not "Web application"). <b>Name:</b> <code>Photo Mover Mac</code>. Click <b>Create</b>.</li>
+  <li>In the box that appears, click <b>Download JSON</b> <b>straight away</b>. Google shows the secret part
+    only at this moment. The file goes to the <b>Downloads</b> folder and is named like
+    <code>client_secret_1234-abc.apps.googleusercontent.com.json</code>.
+    <br><span class="muted">Missed it? Delete that client, create a new one and download right away.</span></li>
+</ol>
+<div class="box">Keep this file private: it identifies this Photo Mover. (The actual Google sign-in is never stored in a file;
+it goes in the Mac's Keychain.) Google deletes key files that go unused for about 6 months: if Photo Mover
+later says the key is invalid after a long break, repeat this step.</div>
+<label class="done"><input type="checkbox"> Done</label>
+
+<h2 id="s5">Step 5. <span class="tag">Workspace</span> only: make sure Google Photos is on</h2>
+<p class="muted">Personal accounts: skip this step.</p>
+<ol>
+  <li>Open <a href="https://admin.google.com/ac/appslist/additional" target="_blank">admin.google.com → Apps → Additional Google services</a>.</li>
+  <li>Find <b>Google Photos</b>. It must be <b>ON for everyone</b> (or ON for the group the account is in). Click it to change.</li>
+  <li>If the organization blocks apps it doesn't trust: <b>Security → Access and data control → API controls</b>,
+    tick <b>Trust internal, domain-owned apps</b>.</li>
+  <li>Changes can take a few minutes (rarely up to a day). Check by opening
+    <a href="https://photos.google.com" target="_blank">photos.google.com</a> with the account: if Photos opens, it's on.</li>
+</ol>
+<label class="done"><input type="checkbox"> Done</label>
+
+<h2 id="s6">Step 6. Optional: ask for a higher daily limit</h2>
+<p>Google allows <b>10,000 requests a day</b>. That's roughly 9,500 photos a day whatever the internet speed,
+so 150,000–400,000 files take <b>about 2–6 weeks</b>. Photo Mover plans for this by itself: it pauses
+when the day's limit is used up and continues after midnight Pacific time (3 a.m. Eastern).
+To go faster you can ask Google for more (it may say no, and that's fine):</p>
+<ol>
+  <li>Open <a href="https://console.cloud.google.com/apis/api/photoslibrary.googleapis.com/quotas" target="_blank">the Photos API quotas page</a>.</li>
+  <li>Select <b>Requests per day</b>, click <b>Edit quota</b> (or "Request increase") and explain, for example:
+    <i>"One-time move of a family photo archive (about N files) into my own Google Photos."</i></li>
+  <li>If Google approves, enter the new number in Photo Mover: <b>Settings → Speed → Google requests per day</b>.</li>
+</ol>
+
+<h2 id="s7">Step 7. Give the key file to Photo Mover and sign in</h2>
+<ol>
+  <li>In Photo Mover's main screen, click <b>Choose key file…</b> and pick the <code>client_secret_….json</code>
+    file in <b>Downloads</b>.</li>
+  <li>Click <b>Sign in with Google</b>. The browser opens Google's sign-in.</li>
+  <li>Choose the account. <span class="tag">Personal</span> Google says <b>"Google hasn't verified this app"</b>:
+    click <b>Advanced</b>, then <b>Go to Photo Mover (unsafe)</b>. It's your own app from step 3, so this is safe.</li>
+  <li>Click <b>Continue</b> / <b>Allow</b>. If there are checkboxes, <b>tick all of them</b>.</li>
+  <li>Back in Photo Mover, check the email address it shows is the right account, then confirm. No upload
+    can start before this.</li>
+  <li><i>Optional:</i> in the detailed view, <b>Google account → Test connection</b> checks the sign-in,
+    that Google Photos accepts uploads, and the upload speed.</li>
+</ol>
+<p>That's it. Next, Photo Mover asks you to choose the photo folders. Try one small folder first and check it
+on <a href="https://photos.google.com" target="_blank">photos.google.com</a>, then add the rest.</p>
+
+<h2 id="trouble">If something goes wrong</h2>
+<table>
+<tr><th>What you see</th><th>What to do</th></tr>
+<tr><td>"This is a 'Web application' client"</td><td>Step 4: create a <b>Desktop app</b> client instead.</td></tr>
+<tr><td>"The client file has no secret in it"</td><td>Step 4: create a new Desktop app client and click <b>Download JSON</b> right away.</td></tr>
+<tr><td>"Access blocked: Photo Mover can only be used within its organization"</td><td>The browser is signed in to a different account. Choose the account from the organization, or sign out of the others.</td></tr>
+<tr><td>"Access blocked: Photo Mover has not completed the Google verification process" / "only accessible to test users"</td><td>Personal account: do step 3b (Publish app), or add the address as a test user.</td></tr>
+<tr><td>"Google hasn't verified this app"</td><td>Expected for personal accounts: <b>Advanced → Go to Photo Mover (unsafe)</b>.</td></tr>
+<tr><td>"Photos Library API has not been used in project … or it is disabled"</td><td>Step 2 (check the project picker says Photo Mover).</td></tr>
+<tr><td>"Google Photos is turned off for this account" / permission denied</td><td>Step 5 (Workspace).</td></tr>
+<tr><td>"Access blocked" / "admin policy" / "This app is blocked"</td><td>Step 5, point 3 (Workspace API controls).</td></tr>
+<tr><td>Photo Mover says "Sign in to continue" about a week after starting</td><td>Personal: the app is still in "Testing". Do step 3b, then sign in again. Workspace: check the Audience is Internal.</td></tr>
+<tr><td>The Mac asks whether "python" may use the Keychain</td><td>Click <b>Always Allow</b>: it's Photo Mover storing the sign-in securely.</td></tr>
+<tr><td>"Daily Google limit reached"</td><td>Normal for big libraries. Leave the Mac on: it continues by itself after the reset.</td></tr>
+</table>
+<p class="muted">To take away Photo Mover's access at any time:
+<a href="https://myaccount.google.com/permissions" target="_blank">myaccount.google.com/permissions</a> → Photo Mover →
+Remove access. That does <b>not</b> delete anything that was uploaded.</p>
+
+<script>
+  document.querySelectorAll("button.copy").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var text = document.getElementById(b.getAttribute("data-copy")).textContent;
+      var ok = function () { b.textContent = "Copied ✓"; setTimeout(function () { b.textContent = "Copy these lines"; }, 2500); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(ok, function () { fallback(); });
+      } else { fallback(); }
+      function fallback() {
+        var r = document.createRange(); r.selectNodeContents(document.getElementById(b.getAttribute("data-copy")));
+        var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+        try { document.execCommand("copy"); ok(); } catch (e) { b.textContent = "Selected: press Cmd+C"; }
+      }
+    });
+  });
+</script>
+</body>
+</html>

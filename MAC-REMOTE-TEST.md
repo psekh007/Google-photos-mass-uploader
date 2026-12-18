@@ -33,7 +33,7 @@ so you remove them yourself afterwards). It does **not** have to be the client's
      "Photo Mover test", and put ~20 of **your own** photos in it (for example, downloaded
      from your email or Drive). Don't use her photos.
 2. **Install like the client.** Download the **app** zip, unzip it, and drag **Photo Mover.app**
-   into **Applications**. Open it. If it's blocked, use Open Anyway as in Part A.
+   into **Applications**. Open it. If it's blocked, use Open Anyway as in Part A; if nothing happens after that, double-click it again.
    The first start takes a few minutes, then the window opens.
 3. **Google key file.** Send the client_secret JSON to the Mac with Chrome Remote Desktop's file
    transfer (not by email), then click **Choose key file**. Delete the JSON from Downloads

@@ -107,9 +107,17 @@ def test_callback_error_param_is_shown_safely(app):
 def test_domain_warning(app, db, fake):
     sign_in_with_fake(authm.AuthManager(db), fake)
     a = app.get("/api/auth").json()
-    assert a["expected_domain"] == "studentrelief.ca" and a["domain_ok"] is False
+    assert a["expected_domain"] is None and a["domain_ok"] is True  # no domain expected by default
+    app.post("/api/settings", json={"expected_domain": "studentrelief.ca"})
+    assert app.get("/api/auth").json()["domain_ok"] is False
     app.post("/api/settings", json={"expected_domain": "example.org"})
     assert app.get("/api/auth").json()["domain_ok"] is True
+
+
+def test_google_setup_guide_is_served_without_the_token(app):
+    page = TestClient(app.app).get("/google-setup")  # no token: it's opened in the real browser
+    assert page.status_code == 200 and "Desktop app" in page.text and "Publish app" in page.text
+    assert "studentrelief" not in page.text
 
 
 def test_signin_change_of_account_drops_confirmation(app, db, fake):

@@ -7,6 +7,14 @@
 The first start sets itself up (a few minutes, needs internet). A notification says so, and the
 Photo Mover window opens by itself when it's ready.
 
+**Before you start:** the Mac needs about **40–50 GB of free disk space** (very large videos are cut
+into pieces on the Mac's own disk while they upload; the photo drive is only ever read).
+
+**Google key file:** Photo Mover asks for a Google key file the first time. If you don't have one,
+open **How to set up Google.html** (next to the app, or the **How to set up Google** button on Photo
+Mover's first screen) and follow it: about 15 minutes, once, for the Google account that will
+receive the photos.
+
 ## If the Mac says it "can't verify" Photo Mover
 
 Photo Mover isn't registered with Apple (that costs a yearly fee), so the first time macOS may say
@@ -17,6 +25,8 @@ verify"*). This happens once:
 2. Open **System Settings → Privacy & Security**.
 3. Scroll down to the line *"Photo Mover" was blocked…* and click **Open Anyway**.
 4. Enter the Mac's password if asked, then click **Open Anyway** again.
+5. **If nothing happens after that, double-click Photo Mover again.** (Right after "Open Anyway"
+   macOS sometimes fails to start it the first time; the second try works.)
 
 From then on it opens normally. If you opened it before moving it into Applications, Photo Mover
 offers to **Move to Applications** by itself: click that button.

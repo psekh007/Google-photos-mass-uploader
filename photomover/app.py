@@ -286,6 +286,8 @@ def create_app(st: AppState) -> FastAPI:
             return JSONResponse({"error": "forbidden host"}, status_code=403)
         if request.url.path == "/oauth/callback":
             return await call_next(request)  # protected by the single-use OAuth state instead
+        if request.url.path == "/google-setup":
+            return await call_next(request)  # the setup guide: a static help page, opened in the browser
         tok = request.query_params.get("t") or request.cookies.get(f"{COOKIE}_{st.port}") or request.headers.get("x-pm-token")
         if not tok or not secrets.compare_digest(tok, st.token):
             if request.url.path in ("/", "/index.html"):
@@ -308,6 +310,10 @@ def create_app(st: AppState) -> FastAPI:
     @app.get("/")
     async def index() -> Response:
         return FileResponse(STATIC / "index.html")
+
+    @app.get("/google-setup")
+    async def google_setup() -> Response:
+        return FileResponse(STATIC / "google-setup.html")
 
     @app.get("/static/{name}")
     async def static(name: str) -> Response:
@@ -965,8 +971,8 @@ def connection_test(st: AppState) -> dict[str, Any]:
         c.probe()
         step("Google Photos", True, "Photos accepts uploads from this account")
     except ApiError as e:
-        hint = {"not_enabled": " Enable the Photos Library API (SETUP.md step 2).",
-                "permission": " Turn on Google Photos for the account (SETUP.md step 5)."}.get(e.kind, "")
+        hint = {"not_enabled": " Turn on the Photos Library API (How to set up Google, step 2).",
+                "permission": " Turn on Google Photos for the account (How to set up Google, step 5)."}.get(e.kind, "")
         step("Google Photos", False, f"{e.args[0][:300]}{hint}")
     except Exception as e:
         step("Google Photos", False, str(e))

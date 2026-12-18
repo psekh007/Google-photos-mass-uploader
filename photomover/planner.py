@@ -256,7 +256,7 @@ def estimate(db: Database, bytes_per_s: float | None = None) -> dict[str, Any]:
 def storage_check(storage: dict[str, Any] | None, needed: int) -> dict[str, Any]:
     """storage: Drive about.storageQuota (strings) or None if unavailable."""
     if storage is None:
-        return {"state": "unknown", "message": "Couldn't check Google storage (optional; see SETUP.md)."}
+        return {"state": "unknown", "message": "Couldn't check Google storage (optional; How to set up Google, step 2)."}
     try:
         usage = int(storage.get("usage") or 0)
         limit = int(storage["limit"]) if storage.get("limit") not in (None, "") else None

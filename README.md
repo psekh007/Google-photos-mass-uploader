@@ -70,7 +70,7 @@ Tip for a demonstration: start with one subfolder.
 settings, the timeline and diagnostics. The app remembers which view was used last.
 
 ### Then (detailed view)
-1. **Google account** (once): follow [SETUP.md](SETUP.md) to make the Google client file (about 10 minutes),
+1. **Google account** (once): follow **How to set up Google** (button on the first screen; also [SETUP.md](SETUP.md)) to make the Google key file (about 15 minutes),
    add it, click *Sign in with Google*, then tick the box and *Confirm* the account. macOS may ask whether
    Python can use the Keychain: click **Always Allow**. *Test connection* checks everything.
 2. **Sources** → *Choose folders…* (or type a path like `/Volumes/MyDrive/Photos`).
@@ -91,7 +91,7 @@ Google allows **10,000 requests per day** per Google Cloud project. Each photo c
 (big videos one per 256 MB), plus one per 50 items to add them to albums. So roughly **9,000–9,500 files a
 day**: 150,000 files take about 16–17 days, 400,000 about 6 weeks, whatever the internet speed. When the daily
 limit is reached Photo Mover waits and continues by itself after midnight Pacific time (3 am in Toronto /
-Eastern time). You can ask Google for a higher limit (SETUP.md step 6); if it's granted, enter it under
+Eastern time). You can ask Google for a higher limit (How to set up Google, step 6); if it's granted, enter it under
 Settings → Speed → *Google requests per day*.
 
 ### First real run (strongly recommended)
@@ -150,7 +150,7 @@ your original too. On the "All done" screen Photo Mover says how many were alrea
 | Many "unreadable" files | The drive may be failing. Copy it to another drive before going further. |
 | "Daily limit" | Normal: Google's 10,000 requests/day. It continues by itself after midnight Pacific. Leave it running. |
 | "Sign in again" | Google account screen → *Sign in again*. The upload continues where it was. |
-| "Google refused the upload" / "Needs attention" | Google account → *Test connection* says which SETUP.md step to redo (API not enabled, Photos turned off for the account…). |
+| "Google refused the upload" / "Needs attention" | Google account → *Test connection* says which step of How to set up Google to redo (API not enabled, Photos turned off for the account…). |
 | Keychain keeps asking for a password | Click **Always Allow** (not *Allow*). |
 | "Waiting for disk space" | Free space on the Mac (it needs room for temporary copies), or lower Settings → Fixes → work folder size. |
 | Red "Not finished" banner after the upload | *Retry these*, then *Continue upload*, then *Verify* again. The report's "Upload failed" category lists each file and the reason. |

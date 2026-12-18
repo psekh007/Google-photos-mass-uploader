@@ -70,7 +70,9 @@ def test_sign_in_confirm_and_refresh(db, fake, mem_keyring):
         a.confirm("someone-else@example.org")
     a.confirm("Tester@Example.org")
     assert a.ready_to_upload() == (True, "")
-    # expected domain warning (not a block)
+    # expected domain warning (not a block); no domain is expected by default
+    assert a.status()["domain_ok"] is True
+    db.set_setting("expected_domain", "studentrelief.ca")
     assert a.status()["domain_ok"] is False
     # forced refresh gets a new access token
     t1 = a.access_token()

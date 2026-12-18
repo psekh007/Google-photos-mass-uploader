@@ -128,7 +128,11 @@ def build() -> Path:
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
     out = DIST / "Photo-Mover-mac.zip"
     guide = (ROOT / "INSTALL-MAC.md").read_text() if (ROOT / "INSTALL-MAC.md").exists() else ""
-    _zip(stage, out, {"READ ME FIRST.txt": (guide, 0o644)})
+    _zip(stage, out, {
+        "READ ME FIRST.txt": (guide, 0o644),
+        # Also inside the app (Connect Google Photos screen); here so it can be read before installing.
+        "How to set up Google.html": ((ROOT / "photomover" / "static" / "google-setup.html").read_text(), 0o644),
+    })
     # The one-click test kit for a helper with a Mac (no photos, drive or Google account needed).
     kit = DIST / "Photo-Mover-Mac-test-kit.zip"
     _zip(stage, kit, {

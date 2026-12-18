@@ -1002,8 +1002,9 @@ function simpleModel(d) {
   // Step 1: Google account
   if (!a.client) {
     m.title = "Connect Google Photos"; m.ringOpts = { icon: "google" };
-    m.msg = "Photo Mover needs its Google key file (a .json file you were given) once. Choose it to begin.";
+    m.msg = "Photo Mover needs a Google key file (a .json file) once. If you don't have one yet, \"How to set up Google\" shows how to make it (about 15 minutes).";
     m.acts.push(["client", "Choose key file…"]);
+    m.acts.push(["guide", "How to set up Google", true]);
     return m;
   }
   if (!a.signed_in) {
@@ -1207,6 +1208,12 @@ document.addEventListener("click", (e) => {
   if (href.origin === location.origin && TOKEN) href.searchParams.set("t", TOKEN);  // the browser has no cookie
   openExternal(href.toString());
 }, true);
+// The Google setup guide opens in the real browser, next to Google Cloud, where it is followed.
+function openGuide(anchor) {
+  const url = location.origin + "/google-setup" + (anchor || "");
+  if (IN_APP()) return openExternal(url);
+  window.open(url, "_blank");
+}
 async function openSignin(before) {
   if (IN_APP()) {
     if (before) await before();
@@ -1227,6 +1234,7 @@ async function openSignin(before) {
 }
 const SIMPLE_ACTS = {
   client: async () => { $("s-client-file").value = ""; $("s-client-file").click(); },
+  guide: async () => openGuide(""),
   signin: () => openSignin(null),
   stopsignin: () => openSignin(async () => {
     toast("Pausing the upload so you can sign in…", 8000);

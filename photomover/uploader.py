@@ -1292,7 +1292,7 @@ class Uploader:
             return
         if e.kind in ("permission", "not_enabled"):
             self._requeue_soft(u)
-            self._wait("blocked", 300, f"Google refused the upload ({e.args[0][:200]}). Check SETUP.md "
+            self._wait("blocked", 300, f"Google refused the upload ({e.args[0][:200]}). Check How to set up Google "
                        "(Photos turned on for the account? Library API enabled?), then press Resume.")
             return
         if e.kind in ("network", "timeout"):

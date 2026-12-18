@@ -274,7 +274,7 @@ def check_google() -> list[Check]:
         load_client_config()
         out.append(Check("Google client file", OK, str(config.client_secret_path())))
     except AuthError as e:
-        out.append(Check("Google client file", WARN, str(e), "Follow SETUP.md, then add the file on the "
+        out.append(Check("Google client file", WARN, str(e), "Follow How to set up Google (on the Connect Google Photos screen), then add the file on the "
                          "Google account screen (or: python -m photomover setup-client FILE.json)."))
         return out
     try:

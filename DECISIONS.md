@@ -261,3 +261,14 @@ old behaviour stays (re-upload, possible duplicates); a check costs one request 
 ## Pre-flight wording
 * Videos over 10 GB are counted as "will be split" (or shrunk), not "won't upload", unless the big
   video setting is Skip.
+
+## Client uses their own Google account (owner, 2026-12-18)
+The owner said the client will use their **own** Google account, so the key file can't be built in
+and the owner sets up Google on the client's laptop. Consequences:
+- The default `expected_domain` is now empty (no "not a @studentrelief.ca account" warning). It can
+  still be set in Settings.
+- The Google setup guide is built into the app (`/google-setup`, `photomover/static/google-setup.html`,
+  also "How to set up Google.html" next to the app in the zip) and covers personal accounts too:
+  External + **Publish app** (in "Testing" Google ends sign-ins after 7 days), with the
+  "Google hasn't verified this app → Advanced → Go to Photo Mover" step explained.
+- Delivery on a USB stick (avoids the "Open Anyway" block).

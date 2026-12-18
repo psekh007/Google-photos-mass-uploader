@@ -267,7 +267,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "ntfy_server": "https://ntfy.sh",
     # mac
     "pmset_disksleep": False,
-    "expected_domain": "studentrelief.ca",
+    "expected_domain": "",
 }
 
 SETTING_CHOICES: dict[str, tuple[str, ...]] = {

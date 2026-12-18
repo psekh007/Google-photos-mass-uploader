@@ -544,6 +544,9 @@ def _alive(url: str, timeout: float = 1.0) -> bool:
 
 
 BACKGROUND_ENV = "PHOTOMOVER_BACKGROUND_CHILD"
+# How long a new start waits for a Photo Mover that is still starting or stopping (a Quit during
+# an upload can take up to about a minute and a half: uploads 45 s, jobs 30 s, backup).
+LOCK_WAIT_S = 120
 
 
 def _launch_background(args: argparse.Namespace) -> int:
@@ -567,15 +570,21 @@ def _launch_background(args: argparse.Namespace) -> int:
     if args.only_if_interrupted and not _upload_was_interrupted():
         return 0  # started at login: nothing to continue, so don't run in the background
     lock = _acquire_lock()
-    if lock is None:  # already running (or just starting): show it
-        for _ in range(150):
+    if lock is None:
+        # Already running (show it), still starting (wait for it), or still stopping after Quit
+        # (wait until it has gone, then start afresh: opening it again right after Quit must work).
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while lock is None:
             url = uf.read_text().strip() if uf.exists() else ""
             if url and _alive(url):
                 print("Photo Mover is already running in the background. Opening its window.")
                 return 0 if args.only_if_interrupted else show(url)
-            time.sleep(0.2)
-        print("Photo Mover is still starting or stopping. Wait a minute, then open it again.")
-        return 1
+            if time.monotonic() > deadline:
+                print("Photo Mover is still starting or stopping. Wait a minute, then open it again.")
+                return 1
+            time.sleep(0.3)
+            lock = _acquire_lock()
+        log.info("The previous Photo Mover has finished stopping; starting a new one")
     lock.close()  # the background server takes the lock itself
     uf.unlink(missing_ok=True)
     console = config.logs_dir() / "server-console.log"
