@@ -267,11 +267,17 @@ def locate_volume(uuid: str, last_mount_point: str | None = None) -> VolumeInfo 
             continue
         if vi.uuid == uuid:
             return vi
-    # Non-mac fallback identifiers embed the path; also accept a direct check.
+    # Non-mac fallback identifiers (Linux / WSL test mode) hash the path and its device number.
+    # The device number changes when the system restarts its mounts (a WSL update restarted the
+    # VM and /mnt/c, /mnt/d came back with new numbers), so the same folder at the same path is
+    # the same drive here. Each file is still checked (size and date) before it is uploaded.
     if uuid.startswith("PATH-") and last_mount_point and Path(last_mount_point).exists():
         vi = _fallback_volume_info(Path(last_mount_point))
-        if vi.uuid == uuid:
-            return vi
+        if vi.uuid != uuid:
+            log.info("Drive at %s: device number changed since it was added; same path, same drive",
+                     last_mount_point)
+            vi.uuid = uuid
+        return vi
     return None
 
 

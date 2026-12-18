@@ -200,3 +200,23 @@ def test_power_status(monkeypatch):
 
     monkeypatch.setattr(mac, "run_cmd", run)
     assert mac.power_status() == {"on_battery": True, "low_power_mode": True}
+
+
+def test_fallback_drive_id_survives_a_changed_device_number(tmp_path, monkeypatch):
+    """WSL test: after a WSL update restarted the VM, /mnt/c and /mnt/d got new device numbers,
+    the path-based drive id changed and both folders showed as 'Plug in your drive'."""
+    from photomover import mac
+
+    old = mac._fallback_volume_info(tmp_path).uuid
+    real_stat = mac.os.stat
+
+    class St:
+        def __init__(self, st):
+            self.st_dev = st.st_dev + 1000
+            self.st_mode = st.st_mode
+
+    monkeypatch.setattr(mac.os, "stat", lambda p, *a, **k: St(real_stat(p, *a, **k)))
+    assert mac._fallback_volume_info(tmp_path).uuid != old  # the hash really changed
+    vi = mac.locate_volume(old, str(tmp_path))
+    assert vi is not None and vi.uuid == old
+    assert mac.locate_volume("REAL-MAC-UUID", str(tmp_path / "gone")) is None

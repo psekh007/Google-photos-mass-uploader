@@ -366,6 +366,17 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-18 afternoon (build session).** WSL blocker fixed: "Plug in your drive" appeared
+  although /mnt/c and /mnt/d were mounted.
+  - Cause: the non-Mac fallback drive id hashes `mount|st_dev`, and the WSL VM restart gave
+    the 9p mounts new st_dev numbers.
+  - Fix: `mac.locate_volume` now accepts a `PATH-` id when the stored `last_mount_point`
+    exists, keeping the stored id. Files are still size/date-checked before upload. Macs use
+    diskutil's VolumeUUID and are unaffected.
+  - Test added: `test_mac.py::test_fallback_drive_id_survives_a_changed_device_number`.
+  - **Follow-up (not done):** when the only remaining work is creating already-uploaded
+    items (uploaded_bytes), the UI should not require the drive to be connected.
+
 - **2026-12-18 midday (build session). Large videos are now paced by volume.**
   - **The evidence.** The concurrent-write 429 came back at 08:12, after ~45 GB of big items
     were created in 20 min, one per request. It then hit every item in turn, so it is
