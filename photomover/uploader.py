@@ -112,8 +112,16 @@ class Uploader:
     def __init__(self, db: Database, client: PhotosClient, auth: Any = None,
                  notify: Callable[[str, str, str], None] | None = None, keep_awake: bool = True,
                  stall_seconds: float = config.STALL_SECONDS, account: str | None = None,
-                 on_done: Callable[[str], None] | None = None, journal_path: Any = None) -> None:
+                 on_done: Callable[[str], None] | None = None, journal_path: Any = None,
+                 scan_gate: Callable[[], frozenset[int] | None] | None = None) -> None:
         self.db = db
+        # Upload while scanning: returns None when no scan is running, else the ids of sources the
+        # scan hasn't finished listing yet. While a scan runs, only files that can't turn out to be
+        # duplicates are picked (see _scan_filter).
+        self.scan_gate = scan_gate or (lambda: None)
+        self._scan_was_active = False
+        self._last_scan_plan = 0.0
+        self._scan_plan_cost = 0.0
         self.client = client
         self.auth = auth
         self.notify = notify or (lambda kind, title, msg: None)
@@ -260,7 +268,10 @@ class Uploader:
             journal.catch_up(self.db, self.journal_path)
         except Exception:
             log.exception("Upload journal catch-up failed")
-        planner.plan_albums(self.db)
+        # During a scan, keep albums Google already knows about as they are (incremental).
+        self._scan_was_active = self.scan_gate() is not None
+        planner.plan_albums(self.db, incremental=self._scan_was_active)
+        self._last_scan_plan = time.monotonic()
         self._recover()
         try:
             fixers.clean_orphans(self.db, self.settings)
@@ -325,6 +336,7 @@ class Uploader:
             if self._handle_waiting():
                 time.sleep(0.5)
                 continue
+            scanning = self._scan_tick()
             if (not self._queue and len(self._inflight) < self.concurrency
                     and time.monotonic() - self._last_refill > 1.0):
                 self._last_refill = time.monotonic()
@@ -333,6 +345,13 @@ class Uploader:
             busy = bool(self._inflight) or bool(self._create_q) or self._create_running()
             if not started and not busy:
                 if not self._queue and not self._refill():
+                    if scanning:
+                        # Nothing safe to send yet: the scan is still finding/fingerprinting files.
+                        self._flush_creates(force=True)
+                        self._set_phase("waiting_scan", "Still looking through your photos; more will start "
+                                        "moving as soon as they are ready")
+                        time.sleep(1.0)
+                        continue
                     if self._only_disconnected_left():
                         self._wait("drive", 10, "Waiting for the drive to be reconnected")
                         continue
@@ -535,7 +554,7 @@ class Uploader:
                 f"SELECT p.*, f.relpath AS f_relpath FROM parts p JOIN files f ON f.id=p.file_id "
                 f"JOIN sources s ON s.id=f.source_id WHERE p.status IN ('pending','uploading') "
                 f"AND f.status='uploading' AND s.enabled=1 AND f.source_id IN ({ids}) "
-                f"ORDER BY f.id, p.part_index LIMIT 50"):
+                f"{self._scan_filter(parts_only=True)}ORDER BY f.id, p.part_index LIMIT 50"):
             if ("part", r["id"]) in busy or self._not_before.get(("part", r["id"]), 0) > now:
                 continue
             f = self.db.one("SELECT f.*, s.volume_uuid, s.root_relpath AS src_root FROM files f "
@@ -544,6 +563,7 @@ class Uploader:
                 out.append(self._part_unit(dict(f), dict(r)))
         # 2) files
         todo = planner.todo_where(self.settings, include_failed=False)
+        scan_sql = self._scan_filter()
         skip_ids = [k[1] for k in busy if k[0] == "file"] + [
             k[1] for k, t in self._not_before.items() if k[0] == "file" and t > now]
         skip_sql = (f"AND f.id NOT IN ({','.join(str(int(i)) for i in skip_ids)}) " if skip_ids else "")
@@ -551,7 +571,7 @@ class Uploader:
             f"SELECT f.*, s.volume_uuid, s.root_relpath AS src_root FROM files f JOIN sources s "
             f"ON s.id=f.source_id WHERE {planner.ACTIVE} AND {todo} AND f.status <> 'uploaded_bytes' "
             f"AND f.source_id IN ({ids}) AND NOT EXISTS (SELECT 1 FROM parts p WHERE p.file_id=f.id "
-            f"AND f.status='uploading') "
+            f"AND f.status='uploading') {scan_sql}"
             f"{skip_sql}ORDER BY (f.status='uploading') DESC, {self._order_sql()} LIMIT 400")
         for r in rows:
             k = ("file", r["id"])
@@ -563,6 +583,52 @@ class Uploader:
         with self._lock:
             self._queue = deque(out)
         return bool(out)
+
+    def _scan_filter(self, parts_only: bool = False) -> str:
+        """Extra SQL (on alias f) while a scan runs alongside the upload; '' otherwise.
+
+        Safe to upload during a scan: files of sources whose listing is complete, already analyzed,
+        and with a size no other file in the ledger has (a duplicate needs the exact same size, so
+        such a file can't be one). Same-size files wait for the scan's fingerprint step."""
+        pending = self.scan_gate()
+        if pending is None:
+            return ""
+        if self.db.get_kv("journal_replay_pending"):
+            return "AND 0 "  # a restored ledger is being reconciled by the scan: wait for it
+        sql = (f"AND f.source_id NOT IN ({','.join(str(int(i)) for i in pending)}) " if pending else "")
+        if parts_only:
+            return sql
+        sql += ("AND f.analyzed_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM files g WHERE g.size=f.size "
+                "AND g.id<>f.id AND g.missing=0 AND g.is_excluded=0) ")
+        if self.settings.get("album_mode") != "flat":
+            sql += "AND f.album_id IS NOT NULL "
+        return sql
+
+    def _scan_tick(self) -> bool:
+        """Keep albums planned while a scan adds files. True while a scan is running."""
+        active = self.scan_gate() is not None
+        now = time.monotonic()
+        # Planning reads the whole ledger (seconds at 400,000 files): at most 1/6 of the time.
+        if active and now - self._last_scan_plan > max(10.0, 5 * self._scan_plan_cost):
+            self._last_scan_plan = now
+            if self.settings.get("album_mode") != "flat" and self.db.scalar(
+                    "SELECT 1 FROM files WHERE album_id IS NULL AND status='ready' AND analyzed_at IS NOT NULL "
+                    "AND missing=0 AND is_excluded=0 LIMIT 1"):
+                planner.plan_albums(self.db, incremental=True)
+                self._scan_plan_cost = time.monotonic() - now
+                self._last_scan_plan = time.monotonic()
+        if active and not self._scan_was_active:
+            with self._lock:
+                self._queue.clear()  # loaded without the scan's rules
+        if self._scan_was_active and not active:
+            # The scan just ended: plan the rest and drop the gated queue so everything is eligible.
+            log.info("Scan finished during the upload; planning albums for the remaining files")
+            planner.plan_albums(self.db, incremental=True)
+            with self._lock:
+                self._queue.clear()
+            self._last_refill = 0.0
+        self._scan_was_active = active
+        return active
 
     def _only_disconnected_left(self) -> bool:
         conn = set(self._connected_sources())

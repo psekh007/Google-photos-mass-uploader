@@ -50,6 +50,10 @@
         <h2 id="s-title">Starting…</h2>
         <p id="s-msg"></p>
         <div class="s-actions" id="s-action"></div>
+        <label class="s-toggle hidden" id="s-toggle"><input type="checkbox" id="s-toggle-cb">
+          <span class="s-switch" aria-hidden="true"></span>
+          <span><b>Start moving while still looking</b><br><span class="small">Photos begin going to Google Photos
+          a few minutes in, instead of after the whole drive is looked through.</span></span></label>
         <p class="s-hint" id="s-hint"></p>
         <p class="s-hint" id="s-extra"></p>
         <input type="file" id="s-client-file" class="hidden" accept=".json,application/json">
@@ -243,9 +247,15 @@
       <span><b>Fingerprint every file</b><br><span class="muted small">Off (recommended): only files that share a
       size with another file are fingerprinted. That finds exactly the same duplicates while reading far less of
       the drive.</span></span></label>
+    <label class="opt"><input type="checkbox" data-set="upload_during_scan">
+      <span><b>Upload while scanning</b><br><span class="muted small">Off: the whole drive is scanned first. On:
+      Start upload is available during a scan, and files go up as soon as the scan is done with them. Files that
+      share a size with another file wait for the duplicate check at the end, so nothing is sent twice. Same end
+      result either way; on: the first photos arrive sooner.</span></span></label>
     <label class="opt"><input type="checkbox" data-set="use_mtime_fallback">
       <span><b>Use "date modified" when a file has no capture date</b><br><span class="muted small">Off: such files
-      are listed under "No capture date" so you can decide.</span></span></label>
+      are listed under "No capture date" so you can decide. Note: the date is then written into a copy, and
+      Google can't match a changed copy to one already in your library (see "Missing dates").</span></span></label>
     <label class="opt"><span style="min-width:18px"></span>
       <span><b>Minimum photo size (pixels)</b> <input type="number" data-set="min_dimension" min="0" max="10000" style="width:90px"><br>
       <span class="muted small">Google Photos requires photos larger than 256 × 256. Set 0 to never skip small photos.</span></span></label>
@@ -271,7 +281,17 @@
     <h2>Fixes</h2>
     <label class="opt"><span class="lbl">Missing dates</span><span><select data-set="date_fix">
       <option value="fix">Write the date into a copy (recommended)</option><option value="as_is">Upload as is</option></select>
-      <br><span class="muted small">For photos whose date came from the file or folder name. The original on the drive is never touched.</span></span></label>
+      <br><span class="muted small">For photos whose date came from the file or folder name. The original on the drive is never touched.
+      Writing a date makes a new file: if some of these photos are <b>already in Google Photos</b> (a library partly
+      uploaded before), Google won't recognize the copy and keeps both. Choose "Upload as is" for such libraries:
+      files go up unchanged and Google recognizes the ones it already has (they are sent, but no storage is used
+      twice).</span></span></label>
+    <div class="opt"><span class="lbl">Undo date fixes</span><span>
+      <span id="fixed-copies" class="small"></span>
+      <br><span class="muted small">Puts every date-fixed copy Photo Mover uploaded into one album in Google Photos,
+      called “Photo Mover - date-fixed copies”. Open it there, select all, and move them to the trash if they are
+      duplicates. Photo Mover itself never deletes anything from Google Photos. The report (CSV) also lists each
+      uploaded file with its Google Photos link.</span></span></div>
     <label class="opt"><input type="checkbox" data-set="write_year_only_dates"><span><b>Also fix year-only / month-only dates</b>
       <br><span class="muted small">e.g. folder “2009” → 1 January 2009, 12:00.</span></span></label>
     <label class="opt"><span class="lbl">Videos over 10 GB</span><span><select data-set="big_video_action">

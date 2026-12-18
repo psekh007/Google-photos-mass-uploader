@@ -83,7 +83,10 @@ class PlanResult:
     removed: int
 
 
-def plan_albums(db: Database, capacity: int = config.ALBUM_SAFE_ITEMS) -> PlanResult:
+def plan_albums(db: Database, capacity: int = config.ALBUM_SAFE_ITEMS, incremental: bool = False) -> PlanResult:
+    """Give every file still to upload an album. incremental=True is for use while an upload is
+    running (upload while scanning): it only adds albums and assignments, never renames an album
+    or removes one, so the uploader's album-create step can't race with it."""
     settings = db.get_settings()
     flat = settings.get("album_mode") == "flat"
     roots = {r["id"]: source_display_name(r) for r in db.query("SELECT * FROM sources")}
@@ -148,7 +151,7 @@ def plan_albums(db: Database, capacity: int = config.ALBUM_SAFE_ITEMS) -> PlanRe
                     load[a["id"]] += items[idx][1]
                     idx += 1
             # A folder that grew past one album: name part 1 "(Part 1)" if Google hasn't got it yet.
-            if len(parts) > 1:
+            if len(parts) > 1 and not incremental:
                 p1 = parts[0]
                 if (p1["part_number"] or 1) == 1 and not p1.get("google_album_id") and \
                         p1["title"] == base:
@@ -168,7 +171,7 @@ def plan_albums(db: Database, capacity: int = config.ALBUM_SAFE_ITEMS) -> PlanRe
         for aid in albums:
             load[aid] = load.get(aid, 0)
         # Drop planned albums nobody uses that Google never saw.
-        removed = c.execute(
+        removed = 0 if incremental else c.execute(
             "DELETE FROM albums WHERE google_album_id IS NULL AND id NOT IN "
             "(SELECT DISTINCT album_id FROM files WHERE album_id IS NOT NULL)").rowcount
     n_alb = int(db.scalar("SELECT COUNT(*) FROM albums WHERE planned_count>0") or 0)

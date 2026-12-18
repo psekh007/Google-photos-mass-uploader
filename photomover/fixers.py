@@ -219,7 +219,7 @@ def flags_of(row: Any) -> set[str]:
 
 
 def needs_date_fix(row: Any, settings: dict[str, Any]) -> bool:
-    if settings.get("date_fix", "fix") != "fix" or not row["capture_date"]:
+    if settings.get("date_fix", "as_is") != "fix" or not row["capture_date"]:
         return False
     if not (flags_of(row) & set(DATE_FLAGS)):
         return False

@@ -134,6 +134,7 @@ def test_second_run_uploads_nothing(env):
 def test_date_fixed_copy_is_uploaded(env):
     from PIL import Image
 
+    env.db.set_setting("date_fix", "fix")  # opt-in (default is as_is)
     run(env.uploader())
     item = next(i for i in env.fake.items.values() if i.filename == "scan001.jpg")
     assert item.sha256 != env.sha("Family/2012 Christmas/scan001.jpg")  # a copy, not the original
@@ -146,7 +147,7 @@ def test_date_fixed_copy_is_uploaded(env):
 
 
 def test_date_fix_off_uploads_originals(env):
-    env.db.set_setting("date_fix", "as_is")
+    assert env.db.get_settings()["date_fix"] == "as_is"  # the default: files go up unchanged
     run(env.uploader())
     item = next(i for i in env.fake.items.values() if i.filename == "scan001.jpg")
     assert item.sha256 == env.sha("Family/2012 Christmas/scan001.jpg")
@@ -162,7 +163,7 @@ def test_flat_mode_no_albums(env):
 def test_album_split_into_parts(env, monkeypatch):
     monkeypatch.setattr(config, "ALBUM_SAFE_ITEMS", 2)
     from photomover import planner
-    monkeypatch.setattr(planner.plan_albums, "__defaults__", (2,))
+    monkeypatch.setattr(planner.plan_albums, "__defaults__", (2, False))
     run(env.uploader())
     titles = Counter(v["title"] for v in env.fake.albums.values())
     assert "2019 Iceland (Part 1)" in titles and "2019 Iceland (Part 2)" in titles

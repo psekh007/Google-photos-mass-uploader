@@ -52,6 +52,13 @@ button for it: *Choose key file → Sign in with Google → Yes, use this accoun
 Start moving photos → Check everything → All done!* A ring shows how far along it is. Nothing else
 needs to be understood or changed.
 
+**Start moving while still looking** (switch on the "Look through your photos" card, off by default):
+photos start going to Google Photos a few minutes in, instead of after the whole drive has been looked
+through. Useful for a big drive of mostly photos, where looking through everything takes hours (about
+20 files a second). The end result is the same: photos that share their exact size with another file
+(the only ones that can be duplicates) wait for the duplicate check at the end, so nothing is sent twice.
+Tip for a demonstration: start with one subfolder.
+
 **Detailed view** (button at the top right) shows everything below: reports of every file, albums,
 settings, the timeline and diagnostics. The app remembers which view was used last.
 
@@ -100,6 +107,20 @@ internet), Photo Mover still opens and simply tries again the next time it start
 exiftool or ffmpeg from Homebrew, those are used instead.
 
 ---
+
+### Libraries that are partly in Google Photos already
+Files are uploaded **unchanged** by default (Settings → Fixes → Missing dates → *Upload as is*). Google
+recognizes a file it already has and keeps its copy: it is sent again, but no storage is used twice, and
+*Check everything* reports how many were already there (run it any time, also after stopping partway,
+for an early look).
+
+*Write the date into a copy* (opt-in) gives photos whose date came only from the file or folder name a
+proper date, but the copy is a new file: if the photo was already in Google Photos, you then have both.
+If that happened, Settings → Fixes → *Undo date fixes* → **Gather them in one album** puts every
+date-fixed copy Photo Mover uploaded into the album "Photo Mover - date-fixed copies". Open it in
+Google Photos, select all, and move them to the bin (these copies are new files, so this doesn't touch
+your earlier photos). Photo Mover itself never deletes anything. The CSV report also lists every
+uploaded file with its Google Photos link.
 
 ### Undoing a test upload
 To remove a test from Google Photos, open the album in Google Photos and delete the **album** (the photos
@@ -162,9 +183,9 @@ The Terminal commands and the app can't run at the same time (they share the pro
 
 | Result | Meaning |
 |---|---|
-| **ready** | Will upload. It may carry notes: date taken from file/folder name (fixed in a copy before upload), no date found, TIFF/BMP may fail, Live Photo pair, has an .AAE/.XMP sidecar. |
+| **ready** | Will upload. It may carry notes: date taken from file/folder name (written into a copy before upload only if you turn that on), no date found, TIFF/BMP may fail, Live Photo pair, has an .AAE/.XMP sidecar. |
 | **duplicate** | Byte-identical to another file on the drive(s). Only one copy is uploaded. The kept copy is the one with the best date information, then the shortest path. |
-| **needs_fix** | Video over 10 GB. During the upload it is split losslessly into pieces under 10 GB ("Part 1 of 3"…) or, if you choose, re-encoded smaller. *Fix big videos…* on the Overview chooses. The original is never changed. |
+| **needs_fix** | Video over 10 GB (listed as "will be split", not as "won't upload"). During the upload it is split losslessly into pieces under 10 GB ("Part 1 of 3"…) or, if you choose, re-encoded smaller. *Fix big videos…* on the Overview chooses. The original is never changed. |
 | **skipped** | Photo over 200 MB or 200 MP, smaller than 256×256, unsupported type (PSD, WebM…), empty, unreadable, sidecar file, or not a photo/video. |
 
 Google limits (checked 2026-12-17 against the Photos Library API discovery document and Google's

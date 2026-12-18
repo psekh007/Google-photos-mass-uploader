@@ -65,6 +65,9 @@ class Progress:
     current: str = ""
     started_at: float = 0.0
     errors: list[str] = field(default_factory=list)
+    # Upload while scanning: sources of this scan whose listing hasn't finished yet (None = not a
+    # scan). The uploader leaves their files alone until the listing is complete.
+    listing_pending: frozenset[int] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def set(self, **kw: Any) -> None:
@@ -81,6 +84,11 @@ class Progress:
         with self._lock:
             self.errors.append(msg)
             del self.errors[:-50]
+
+    def listing_done(self, source_id: int) -> None:
+        with self._lock:
+            if self.listing_pending is not None:
+                self.listing_pending = self.listing_pending - {source_id}
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -791,10 +799,12 @@ def finalize(db: Database, source_ids: Iterable[int], progress: Progress | None 
                 flags.add("has_sidecar")
             new = ",".join(sorted(flags))
             if new != (r["flags"] or ""):
-                updates.append((new, r["id"]))
+                updates.append((new, r["id"], r["flags"] or ""))
         if updates:
+            # Compare-and-set: an upload running alongside the scan may have added a flag since
+            # the read above; that row keeps its flags (Live Photo marks are advisory).
             with db.write() as c:
-                c.executemany("UPDATE files SET flags=? WHERE id=?", updates)
+                c.executemany("UPDATE files SET flags=? WHERE id=? AND COALESCE(flags,'')=?", updates)
 
     # Duplicates across all connected sources (and anything already uploaded anywhere).
     with db.write() as c:
@@ -914,6 +924,7 @@ def run_pipeline(
     if keep_awake:
         awake.start()
     roots: dict[int, Path] = {}
+    progress.set(listing_pending=frozenset(int(i) for i in source_ids))
     try:
         for sid in source_ids:
             s = db.one("SELECT * FROM sources WHERE id=?", (sid,))
@@ -928,6 +939,7 @@ def run_pipeline(
                 continue
             try:
                 st = fast_scan(db, sid, root, cancel, progress)
+                progress.listing_done(sid)
                 an = analyze(db, sid, root, cancel, progress, use_exiftool=use_exiftool)
                 summary["sources"][sid] = {"path": str(root), "scan": st, "analyze": an}
                 roots[sid] = root

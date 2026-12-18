@@ -25,7 +25,20 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import checklist, config, doctor, fixers, logsetup, mac, media, planner, reports, scanner, verify
+from . import (
+    checklist,
+    cleanup,
+    config,
+    doctor,
+    fixers,
+    logsetup,
+    mac,
+    media,
+    planner,
+    reports,
+    scanner,
+    verify,
+)
 from .auth import AuthError, AuthManager, save_client_config
 from .db import FLAGS, REASONS, Database
 from .jobs import JobBusy, JobManager
@@ -185,6 +198,7 @@ UPLOAD_PILL = {"preparing": "Preparing upload", "uploading": "Uploading", "pausi
                "waiting_network": "Waiting for network", "signed_out": "Sign in again", "blocked": "Needs attention",
                "waiting_space": "Waiting for disk space", "retrying": "Uploading", "stopping": "Stopping",
                "error": "Needs attention", "waiting_google": "Google having problems",
+               "waiting_scan": "Waiting for the scan",
                "storage_full": "Google storage full"}
 
 
@@ -233,6 +247,7 @@ def build_state(st: AppState) -> dict[str, Any]:
         "account": st.account(),
         "upload": st.uploader.snapshot() if st.uploader is not None else None,
         "pmset_pending": bool(st.db.get_kv("pmset_previous")),
+        "upload_during_scan": bool(st.db.get_settings().get("upload_during_scan")),
         **st.extra(),
     }
 
@@ -358,6 +373,8 @@ def create_app(st: AppState) -> FastAPI:
         st.invalidate()
         if _outcome["kind"] == "scan":
             mac.notify("Photo Mover", _outcome["message"][:200])
+        if _outcome["kind"] == "gather" and _outcome.get("result"):
+            _outcome["message"] = _outcome["result"].get("message") or _outcome["message"]
         if _outcome["kind"] == "verify" and _outcome.get("result"):
             st.notifier("verify", "Photo Mover: verification finished", _outcome["result"].get("message", ""))
 
@@ -469,7 +486,8 @@ def create_app(st: AppState) -> FastAPI:
 
     @app.post("/api/settings")
     async def api_settings_set(body: dict[str, Any]) -> dict[str, Any]:
-        if st.jobs.running:
+        # The upload-while-scanning switch may be flipped any time (it only matters at Start).
+        if st.jobs.running and set(body or {}) - {"upload_during_scan"}:
             raise HTTPException(409, "Stop the current scan before changing settings.")
         return await run_in_threadpool(_apply_settings, body)
 
@@ -607,7 +625,7 @@ def create_app(st: AppState) -> FastAPI:
     # ---------------------------------------------------------------- upload controls
     @app.post("/api/upload/start")
     async def api_upload_start() -> dict[str, Any]:
-        if st.jobs.running:
+        if st.jobs.running and not (st.jobs.kind == "scan" and st.db.get_settings().get("upload_during_scan")):
             raise HTTPException(409, f"Wait for the current task ({st.jobs.kind}) to finish.")
         if st.uploading:
             return {"ok": True, "already": True}
@@ -631,8 +649,17 @@ def create_app(st: AppState) -> FastAPI:
             if st.db.get_kv("pmset_previous"):
                 checklist.restore_pmset(st.db)
 
+        def scan_gate() -> frozenset[int] | None:
+            jobs = st.jobs
+            if not (jobs.running and jobs.kind == "scan"):
+                return None
+            pending = jobs.progress.listing_pending
+            if pending is None:  # the scan is just starting: treat every folder as not listed yet
+                return frozenset(int(r["id"]) for r in st.db.query("SELECT id FROM sources"))
+            return pending
+
         st.uploader = Uploader(st.db, st.client(), st.auth, notify=st.notifier, account=st.auth.email,
-                               on_done=finished)
+                               on_done=finished, scan_gate=scan_gate)
         st.uploader.start()
         st.invalidate()
         return {"ok": True, "note": note}
@@ -680,6 +707,28 @@ def create_app(st: AppState) -> FastAPI:
 
         try:
             st.jobs.start("verify", job, _done)
+        except JobBusy as e:
+            raise HTTPException(409, str(e)) from e
+        return {"ok": True}
+
+    @app.get("/api/cleanup/fixed")
+    async def api_cleanup_fixed_counts() -> dict[str, Any]:
+        return await run_in_threadpool(cleanup.counts, st.db)
+
+    @app.post("/api/cleanup/fixed")
+    async def api_cleanup_fixed() -> dict[str, Any]:
+        """Gather uploaded date-fixed copies into one album (Photo Mover never deletes anything)."""
+        if st.uploading:
+            raise HTTPException(409, "Stop the upload first.")
+        ok, why = await run_in_threadpool(st.auth.ready_to_upload)
+        if not ok:
+            raise HTTPException(400, why)
+
+        def job(cancel: threading.Event, progress: scanner.Progress) -> Any:
+            return cleanup.gather_fixed_copies(st.db, st.client(), cancel, progress)
+
+        try:
+            st.jobs.start("gather", job, _done)
         except JobBusy as e:
             raise HTTPException(409, str(e)) from e
         return {"ok": True}

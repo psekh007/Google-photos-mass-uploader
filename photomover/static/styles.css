@@ -148,6 +148,8 @@ body.simple #toasts { bottom: 24px; }
 
 .s-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 22px 0; }
 @media (max-width: 720px) { .s-steps, .s-stats { grid-template-columns: 1fr !important; } }
+/* Three step cards side by side need ~940 px (Windows display scaling makes windows narrower in CSS pixels). */
+@media (max-width: 940px) { .s-steps { grid-template-columns: 1fr !important; } }
 .s-step { background: var(--bg); border-radius: 18px; padding: 16px 18px; display: grid;
   grid-template-columns: 34px minmax(0, 1fr); column-gap: 14px; align-items: center; border: 2px solid transparent; }
 .s-step > div:last-child { min-width: 0; }
@@ -184,3 +186,17 @@ body.simple #toasts { bottom: 24px; }
 button.linklike { font: inherit; background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; }
 button.linklike:hover { text-decoration: underline; }
 .s-btn:focus-visible, button.linklike:focus-visible { outline: 3px solid #7b8cff; outline-offset: 3px; }
+
+/* Simple view: "start moving while still looking" switch */
+.s-toggle { display: flex; align-items: flex-start; gap: 12px; margin: 16px 0 0; padding: 12px 14px;
+  border-radius: 14px; background: var(--bg2); cursor: pointer; font-size: 14px; max-width: 520px; }
+.s-toggle.hidden { display: none; }
+.s-toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.s-switch { flex: 0 0 auto; width: 44px; height: 26px; border-radius: 13px; background: #b9bfcc; position: relative;
+  transition: background .2s; margin-top: 2px; }
+.s-switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .2s; }
+.s-toggle input:checked + .s-switch { background: linear-gradient(135deg, #3d7bff, #8b5cf6); }
+.s-toggle input:checked + .s-switch::after { transform: translateX(18px); }
+.s-toggle input:focus-visible + .s-switch { outline: 3px solid #7b8cff; outline-offset: 2px; }
+.s-toggle .small { color: var(--muted, #6b7280); }

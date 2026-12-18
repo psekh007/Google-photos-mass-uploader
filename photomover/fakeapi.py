@@ -65,6 +65,7 @@ class Item:
     album_id: str | None
     created: float
     data: bytes | None = None
+    other_albums: set[str] = field(default_factory=set)  # added later with batchAddMediaItems
 
 
 class FakeGoogle:
@@ -432,6 +433,30 @@ class _Handler(BaseHTTPRequestHandler):
             if start + size < len(found):
                 out["nextPageToken"] = str(start + size)
             self._send(200, out if page else {})
+        elif u.path.startswith("/v1/albums/") and u.path.endswith(":batchAddMediaItems"):
+            if not self._authorized() or not self._photos_counted():
+                return
+            if self._apply_fault(f.next_fault("albums")):
+                return
+            aid = u.path[len("/v1/albums/"):-len(":batchAddMediaItems")]
+            body = json.loads(self._read_body() or b"{}")
+            ids = list(body.get("mediaItemIds") or [])
+            with f.lock:
+                if aid not in f.albums:
+                    self._album_error(f.deleted_albums.get(aid, 400))
+                    return
+                if not ids or len(ids) > 50 or len(set(ids)) != len(ids):
+                    self._error(400, "INVALID_ARGUMENT", "Request contains an invalid argument.")
+                    return
+                if any(i not in f.items for i in ids):  # e.g. an item the app didn't create
+                    self._error(400, "INVALID_ARGUMENT", "Request contains an invalid media item id.")
+                    return
+                for i in ids:
+                    it = f.items[i]
+                    if it.album_id != aid and aid not in it.other_albums:
+                        it.other_albums.add(aid)
+                        f.albums[aid]["count"] += 1
+            self._send(200, {})
         elif u.path == "/v1/albums":
             if not self._authorized() or not self._photos_counted():
                 return

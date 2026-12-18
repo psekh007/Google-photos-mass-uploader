@@ -24,6 +24,7 @@ def _datefix_setup(db, fake, tmp_path, per=1):
         (root / "2012 Summer" / f"IMG_{i}.jpg").write_bytes(make_jpeg(320, 300, color=(i * 40, 2, 3)))
     r = scanner.add_source(db, str(root))
     scanner.run_pipeline(db, [r.source_id], keep_awake=False)
+    db.set_setting("date_fix", "fix")  # opt in (default: upload as is)
     a = authm.AuthManager(db)
     sign_in_with_fake(a, fake)
     c = PhotosClient(a.token_provider(), QuotaCounter(db), timeout_read=5)

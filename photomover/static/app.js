@@ -52,7 +52,7 @@ async function api(path, opts = {}) {
   else if (opts.method) init.method = opts.method;
   let r;
   try { r = await fetch(path, init); }
-  catch (e) { throw new Error("Can't reach Photo Mover. Is its Terminal window still open?"); }
+  catch (e) { throw new Error("Can't reach Photo Mover. Is its " + winName() + " still open?"); }
   let data = null;
   try { data = await r.json(); } catch (e) { /* non-JSON */ }
   if (r.status === 403) { setConn(false, true); throw new Error(STALE_TAB); }
@@ -123,7 +123,7 @@ function setConn(ok, stale) {
   if (staleTab) ok = false;
   const ca = $("conn-alert");
   ca.classList.toggle("hidden", ok);
-  ca.textContent = ok ? "" : (staleTab ? STALE_TAB : "Lost contact with Photo Mover. Is its Terminal window still open? (This page reconnects by itself.)");
+  ca.textContent = ok ? "" : (staleTab ? STALE_TAB : "Lost contact with Photo Mover. Is its " + winName() + " still open? (This page reconnects by itself.)");
   $("f-conn").className = ok ? "on" : "warn";
   $("f-conn").textContent = ok ? "Connected" : (staleTab ? "Photo Mover was restarted – use the new tab" : "Lost connection – is the Terminal window open?");
 }
@@ -155,6 +155,7 @@ function render(d) {
     // The simple view shows the outcome on its main card; the technical one-liner is for the detailed view.
     if (lastJobFinished !== null && (MODE !== "simple" || !job.last.ok)) toast(job.last.message, 8000);
     lastJobFinished = job.last.finished_at;
+    if (job.last.kind === "gather") loadFixedCopies();
   }
   if (job.last && !job.running && !job.last.ok && job.last.kind === "scan")
     banners.append(h("div", { class: "banner bad adv" }, job.last.message,
@@ -184,7 +185,8 @@ function render(d) {
   const p = job.progress;
   if (job.running) {
     const phaseLabel = { scan: "Listing files", analyze: "Reading photo details", hash: "Checking duplicates",
-      finalize: "Finishing", selftest: "Running self-test", starting: "Starting" }[p.phase] || p.phase;
+      finalize: "Finishing", selftest: "Running self-test", starting: "Starting",
+      gather: "Gathering date-fixed copies into one album" }[p.phase] || p.phase;
     let pct = null;
     if (p.bytes_total) pct = p.bytes_done / p.bytes_total;
     else if (p.total) pct = p.done / p.total;
@@ -224,7 +226,7 @@ function render(d) {
 
   // reason chips
   const chipsEl = $("reason-chips"), chips = fresh(chipsEl);
-  for (const r of s.by_reason) chips.append(h("span", { class: "chip " + (r.status === "needs_fix" ? "amber" : "red") },
+  for (const r of s.by_reason) chips.append(h("span", { class: "chip " + (r.will_fix ? "green" : r.status === "needs_fix" ? "amber" : "red") },
     `${r.label}: ${hn(r.count)}`));
   swapKids(chipsEl, chips);
   $("wont-count").textContent = s.wont_upload.count ? `(${hn(s.wont_upload.count)} files, ${hb(s.wont_upload.bytes)})` : "";
@@ -451,7 +453,8 @@ function renderReportTotals() {
   const s = STATE.summary, el = $("report-totals"); clear(el);
   const t = h("table", { class: "t" }, h("tr", {}, h("th", {}, ""), h("th", { class: "num" }, "Files"), h("th", { class: "num" }, "Size")));
   const rows = [["All files found", s.total_files, s.total_bytes], ["Ready to upload", s.ready.count, s.ready.bytes],
-    ["Duplicates (skipped)", s.duplicates.count, s.duplicates.bytes], ["Won't upload / needs fixing", s.wont_upload.count, s.wont_upload.bytes],
+    ["Duplicates (skipped)", s.duplicates.count, s.duplicates.bytes], ["Videos over 10 GB (will be split into pieces and uploaded)", s.will_fix ? s.will_fix.count : 0, s.will_fix ? s.will_fix.bytes : 0],
+    ["Won't upload", s.wont_upload.count, s.wont_upload.bytes],
     ["In excluded folders", s.excluded.count, s.excluded.bytes]];
   for (const [l, n, b] of rows) t.append(h("tr", {}, h("td", {}, l), h("td", { class: "num" }, hn(n)), h("td", { class: "num" }, hb(b))));
   if (s.missing) t.append(h("tr", {}, h("td", {}, "Missing since last scan"), h("td", { class: "num" }, hn(s.missing)), h("td", {}, "")));
@@ -481,6 +484,20 @@ async function loadSettings() {
     });
     $("settings-note").textContent = "";
   } catch (e) { $("settings-note").textContent = e.message; }
+  loadFixedCopies();
+}
+async function loadFixedCopies() {
+  const el = $("fixed-copies"); clear(el);
+  try {
+    const c = await api("/api/cleanup/fixed");
+    if (!c.date_fixed_uploaded) { el.append("No date-fixed copies have been uploaded."); return; }
+    el.append(`${hn(c.date_fixed_uploaded)} file(s) were uploaded as date-fixed copies` +
+      (c.gathered ? ` (${hn(c.gathered)} already gathered). ` : ". "));
+    if (c.to_gather) el.append(h("button", { class: "b small", onclick: (e) => guarded(e.target, async () => {
+      await api("/api/cleanup/fixed", { body: {} });
+      toast("Gathering them into the album “Photo Mover - date-fixed copies”…", 8000);
+    }) }, c.gathered ? "Gather the rest" : "Gather them in one album"));
+  } catch (e) { el.append(e.message); }
 }
 function readSettings() {
   const out = {};
@@ -567,11 +584,13 @@ function renderUploadControls(d) {
   const up = d.upload, running = !!(up && up.running), paused = running && ["paused", "pausing"].includes(up.phase);
   const busy = d.job.running;
   $("btn-upload").classList.toggle("hidden", running);
-  $("btn-upload").disabled = busy || !(d.account.signed_in && d.account.confirmed);
+  const scanJoin = busy && d.job.kind === "scan" && d.upload_during_scan;  // upload while scanning
+  $("btn-upload").disabled = (busy && !scanJoin) || !(d.account.signed_in && d.account.confirmed);
   $("btn-upload").title = !d.account.signed_in ? "Sign in on the Google account screen first" : (!d.account.confirmed ? "Confirm the account first" : "");
   const nothingLeft = d.progress && d.progress.done;
   $("btn-upload").textContent = nothingLeft ? "Nothing left to upload" : (d.progress && d.progress.uploaded_files ? "Continue upload" : "Start upload");
-  if (nothingLeft) $("btn-upload").disabled = true;
+  if (nothingLeft && !scanJoin) $("btn-upload").disabled = true;
+  if (scanJoin) $("btn-upload").textContent = "Start upload now (while scanning)";
   $("btn-pause").classList.toggle("hidden", !running || paused);
   $("btn-resume").classList.toggle("hidden", !paused);
   $("btn-upstop").classList.toggle("hidden", !running);
@@ -826,6 +845,7 @@ function setRing(pct, opts) {
   $("s-pct-sub").textContent = o.sub || "";
 }
 
+function winName() { return STATE && STATE.platform !== "darwin" ? "Photo Mover (Ubuntu) window" : "Terminal window"; }
 function simpleModel(d) {
   const a = d.account || {}, s = d.summary, job = d.job, up = d.upload, pr = d.progress, v = d.verify;
   const running = !!(up && up.running);
@@ -839,17 +859,24 @@ function simpleModel(d) {
     const ph = up.phase;
     const left = pr && up.speed_bps > 0 ? pr.remaining_bytes / up.speed_bps : null;
     m.ring = pr ? pr.percent / 100 : 0;
-    m.ringOpts = { busy: ph === "uploading" || ph === "preparing" || ph === "retrying", sub: "uploaded" };
+    m.ringOpts = { busy: ph === "uploading" || ph === "preparing" || ph === "retrying", sub: "of the data" };
     const paused = ph === "paused" || ph === "pausing";
     m.title = paused ? "Paused" : ({ preparing: "Getting ready…", stopping: "Stopping safely…",
       daily_limit: "Taking a break (Google\u2019s daily limit)", waiting_network: "Waiting for the internet",
       waiting_drive: "Waiting for the drive", waiting_space: "This Mac's disk is full",
-      waiting_google: "Google is busy — waiting", storage_full: "Google storage is full",
+      waiting_google: "Google is busy — waiting", waiting_scan: "Waiting for the scan to find more", storage_full: "Google storage is full",
       signed_out: "Please sign in again", blocked: "Needs your attention", error: "Needs your attention" }[ph] || "Moving your photos…");
-    m.msg = pr ? `${hn(pr.uploaded_files)} of ${hn(pr.uploaded_files + pr.remaining_files)} photos and videos are safely in Google Photos.` : "";
-    if (!["uploading", "preparing", "retrying"].includes(ph) && up.message) m.msg = up.message;
+    // The ring counts bytes (big videos dominate), the sentence counts files: say both plainly.
+    m.msg = pr ? `${hn(pr.uploaded_files)} of ${hn(pr.uploaded_files + pr.remaining_files)} photos and videos are safely in Google Photos (${hb(pr.uploaded_bytes)} of ${hb(pr.total_bytes)}).` : "";
+    if (!["uploading", "preparing", "retrying", "waiting_scan"].includes(ph) && up.message) m.msg = up.message;
     if (ph === "daily_limit" && up.resume_at) m.msg += " It continues by itself around " + new Date(up.resume_at).toLocaleString() + ".";
     m.hint = ph === "uploading" && left ? "About " + hdur(left) + " left at the current speed." : "";
+    if (job.running && job.kind === "scan") {
+      // Moving while still looking: the totals grow as more photos are found.
+      if (ph === "waiting_scan") m.title = "Moving your photos…";
+      m.ringOpts.busy = true;
+      m.hint = "Still looking through the drive (" + hn(job.progress.done) + " files looked at in this step). More photos join as they are found.";
+    }
     if (ph === "signed_out") {
       // Google needs a new sign-in; that is only allowed once the upload has stopped.
       m.acts.push(["stopsignin", "Sign in again"]);
@@ -866,9 +893,18 @@ function simpleModel(d) {
     if (p.bytes_total) pct = p.bytes_done / p.bytes_total; else if (p.total) pct = p.done / p.total;
     m.step = job.kind === "verify" ? 3 : 2;
     m.ring = pct; m.ringOpts = { busy: true, icon: pct === null ? "search" : "", sub: pct === null ? "" : "done" };
-    m.title = { verify: "Double-checking with Google Photos…", plan: "Getting ready…", selftest: "Running a self-test…" }[job.kind] || "Looking through your photos…";
+    m.title = { verify: "Double-checking with Google Photos…", plan: "Getting ready…", selftest: "Running a self-test…",
+      gather: "Gathering date-fixed copies…" }[job.kind] || "Looking through your photos…";
     m.msg = pct === null ? hn(p.done) + " files looked at so far." : (job.kind === "verify" ? "Making sure every photo arrived." : "Finding photos and videos, and skipping duplicates. Nothing on your drive is changed.");
-    if (job.kind === "scan" && !job.cancelling) m.acts.push(["stopjob", "Stop", true]);
+    if (job.kind === "scan" && !job.cancelling) {
+      const canUp = a.signed_in && a.confirmed;
+      if (d.upload_during_scan && canUp) {
+        m.acts.push(["upload", "Start moving now"]);
+        m.hint = "Photos that might be duplicates wait until looking is finished, so nothing is sent twice.";
+      }
+      if (canUp) m.toggle = true;
+      m.acts.push(["stopjob", "Stop", true]);
+    }
     if (job.cancelling) m.hint = "Stopping…";
     return m;
   }
@@ -932,6 +968,7 @@ function simpleModel(d) {
       m.msg = "Make sure the drive is plugged in, then try again. It continues where it stopped.";
       m.hint = "Details: " + (lastScan.message || "");
       m.acts.push(["scan", "Try again"]);
+      m.toggle = true;
     } else if (empty) {
       m.title = "No photos found here"; m.ringOpts = { icon: "search" };
       m.msg = "That folder has no photos or videos. Choose another folder.";
@@ -941,6 +978,7 @@ function simpleModel(d) {
       m.msg = stopped ? "Looking was stopped earlier. Continue — it picks up where it stopped."
         : "Photo Mover makes a list of every photo and video and spots duplicates. Nothing on the drive is changed.";
       m.acts.push(["scan", stopped ? "Continue looking" : "Start looking"]);
+      m.toggle = true;
     }
     return m;
   }
@@ -948,7 +986,7 @@ function simpleModel(d) {
   m.step = 3;
   const total = pr ? pr.uploaded_files + pr.remaining_files : s.ready.count;
   if (v && v.failed) {
-    m.title = "A few files didn't make it"; m.ring = pr ? pr.percent / 100 : 0; m.ringOpts = { sub: "uploaded" };
+    m.title = "A few files didn't make it"; m.ring = pr ? pr.percent / 100 : 0; m.ringOpts = { sub: "of the data" };
     m.msg = `${hn(v.failed)} file(s) could not be moved yet.`;
     if (retriedOnce) { m.acts.push(["failedlist", "See which"], ["retry", "Try again", true]); m.hint = "If they keep failing, the list says why."; }
     else m.acts.push(["retry", "Try them again"], ["failedlist", "See which", true]);
@@ -991,11 +1029,14 @@ function simpleModel(d) {
   }
   const again = pr && pr.uploaded_files > 0;
   m.title = again ? "Ready to continue" : "Ready to move your photos";
-  m.ring = pr ? pr.percent / 100 : 0; m.ringOpts = again ? { sub: "uploaded" } : { icon: "upload" };
+  m.ring = pr ? pr.percent / 100 : 0; m.ringOpts = again ? { sub: "of the data" } : { icon: "upload" };
   m.msg = h("span", {}, again ? "Still to go: " : "", h("b", {}, `${hn(pr ? pr.remaining_files : total)} photos and videos`),
     ` (${hb(pr ? pr.remaining_bytes : s.ready.bytes)})`, again ? "." : " will go to Google Photos, in albums named after your folders.");
   m.hint = again ? "It picks up exactly where it stopped." : "Large libraries take a few days. You can pause at any time.";
   m.acts.push(["upload", again ? "Continue" : "Start moving photos"]);
+  // Stopped partway: a check of what is already there is a good early look (e.g. how much Google
+  // already had in the library).
+  if (again && v && v.done_unverified) m.acts.push(["verify", "Check what's moved so far", true]);
   return m;
 }
 
@@ -1014,6 +1055,8 @@ function renderSimple(d) {
   $("s-title").textContent = m.title;
   const msgEl = $("s-msg"), msgNew = fresh(msgEl); msgNew.append(m.msg || ""); swapKids(msgEl, msgNew);
   $("s-hint").textContent = m.hint || "";
+  $("s-toggle").classList.toggle("hidden", !m.toggle);
+  if (document.activeElement !== $("s-toggle-cb")) $("s-toggle-cb").checked = !!d.upload_during_scan;
   const actEl = $("s-action"), actNew = fresh(actEl);
   for (const [act, label, second] of m.acts) actNew.append(h("button", { class: "s-btn" + (second ? " second" : ""), "data-act": act, disabled: inFlight.has(act) }, label));
   swapKids(actEl, actNew);
@@ -1021,15 +1064,18 @@ function renderSimple(d) {
   // steps
   const a = d.account || {}, src = d.sources || [];
   const stepsEl = $("s-steps"), st = fresh(stepsEl);
-  const stepCard = (n, title, detail, state) => h("div", { class: "s-step " + state },
+  const stepCard = (n, title, detail, state, full) => h("div", { class: "s-step " + state },
     h("div", { class: "dot" }, state === "done" ? "✓" : state === "warn" ? "!" : String(n)),
-    h("div", {}, h("div", { class: "t" }, title), h("div", { class: "d" }, detail)));
+    h("div", {}, h("div", { class: "t" }, title), h("div", { class: "d", title: full || "" }, detail)));
   const s1done = a.signed_in && a.confirmed;
   st.append(stepCard(1, "Google account", s1done ? a.email : (a.signed_in ? "Confirm the account" : "Not connected yet"),
     s1done ? (a.domain_ok ? "done" : "warn") : (m.step === 1 ? "now" : "")));
   const s2done = m.step === 3;
-  st.append(stepCard(2, "Your photos", src.length ? src.map((x) => ((x.volume_name_at_add || "") + "/" + (x.root_relpath || "")).replace(/\/+/g, "/").replace(/\/$/, "")).join(", ") : "No folder chosen yet",
-    s2done ? "done" : (m.step === 2 ? "now" : "")));
+  // Just the folder's own name (the whole path wraps badly in a small card); the full path on hover.
+  const fullPaths = src.map((x) => x.path || ((x.volume_name_at_add || "") + "/" + (x.root_relpath || "")).replace(/\/+/g, "/").replace(/\/$/, ""));
+  const names = src.map((x, i) => fullPaths[i].replace(/[\\/]+$/, "").split(/[\\/]/).pop() || x.volume_name_at_add || fullPaths[i]);
+  st.append(stepCard(2, "Your photos", src.length ? names.join(", ") : "No folder chosen yet",
+    s2done ? "done" : (m.step === 2 ? "now" : ""), fullPaths.join("\n")));
   const allDone = d.verify && d.verify.state === "green" && d.progress && d.progress.done;
   st.append(stepCard(3, "Move to Google Photos", allDone ? "Done and checked" : (d.progress && d.progress.uploaded_files ? hn(d.progress.uploaded_files) + " moved so far" : "Waiting"),
     allDone ? "done" : (m.step === 3 ? "now" : "")));
@@ -1102,7 +1148,14 @@ const SIMPLE_ACTS = {
       await api("/api/scan", { body: {} }).catch((e) => toast(e.message, 8000));
     }
   },
-  scan: async () => { await api("/api/scan", { body: {} }); },
+  scan: async () => {
+    await api("/api/scan", { body: {} });
+    const a = STATE && STATE.account;
+    if (STATE && STATE.upload_during_scan && a && a.signed_in && a.confirmed) {
+      await sleep(400);  // let the scan get going first
+      await startUpload();
+    }
+  },
   stopjob: async () => { await api("/api/cancel", { body: {} }); toast("Stopping safely… progress is saved."); },
   upload: startUpload,
   pause: async () => { await api("/api/upload/pause", { body: {} }); },
@@ -1129,6 +1182,13 @@ $("screen-simple").addEventListener("click", (e) => {
   inFlight.add(act);
   if (STATE) renderSimple(STATE);
   guarded(null, SIMPLE_ACTS[act]).finally(() => { inFlight.delete(act); if (STATE) renderSimple(STATE); });
+});
+$("s-toggle-cb").onchange = (e) => guarded(null, async () => {
+  const on = e.target.checked;
+  const r = await api("/api/settings", { body: { upload_during_scan: on } });
+  if (r.errors && r.errors.upload_during_scan) { e.target.checked = !on; toast(r.errors.upload_during_scan, 8000); return; }
+  if (STATE) { STATE.upload_during_scan = on; renderSimple(STATE); }
+  toast(on ? "On: photos start moving while Photo Mover is still looking." : "Off: Photo Mover looks through everything first.");
 });
 $("s-client-file").onchange = (e) => guarded(null, async () => {
   const f = e.target.files[0]; if (!f) return;

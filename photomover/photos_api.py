@@ -541,6 +541,16 @@ class PhotosClient:
             raise ApiError("server", "Google did not return an album id")
         return str(aid)
 
+    def add_to_album(self, album_id: str, media_item_ids: list[str]) -> None:
+        """Add items this app created to an album this app created (max 50 per call).
+        Google refuses the whole call if any id isn't one of the app's own items."""
+        if not media_item_ids:
+            return
+        if len(media_item_ids) > config.BATCH_CREATE_MAX_ITEMS:
+            raise ValueError("batchAddMediaItems takes at most 50 items")
+        self._json("POST", self.ep["photos"] + "/albums/" + album_id + ":batchAddMediaItems",
+                   json={"mediaItemIds": list(dict.fromkeys(media_item_ids))})
+
     def album_exists(self, album_id: str) -> bool | None:
         """True/False if Google answers clearly, None if we can't tell (network etc.)."""
         try:

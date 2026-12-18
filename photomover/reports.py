@@ -109,6 +109,20 @@ def summary(db: Database) -> dict[str, Any]:
         "AND f.status NOT IN ('skipped','duplicate')"
     )
     flag_counts = {fl: int(frow[fl] or 0) for fl in FLAG_REPORT if frow is not None and frow[fl]}
+    # Videos over 10 GB are split (or shrunk) and uploaded unless the setting says skip: they
+    # belong under "will be split", not "won't upload".
+    big_action = db.get_settings().get("big_video_action", "split")
+    will_fix = {"count": 0, "bytes": 0, "action": big_action}
+    if big_action != "skip":
+        for r in by_reason:
+            if r["status"] == "needs_fix" and r["reason"] == "too_big_video":
+                will_fix["count"] += r["count"]
+                will_fix["bytes"] += r["bytes"]
+                r["will_fix"] = True
+                r["label"] = ("Video over 10 GB: will be split into pieces" if big_action == "split"
+                              else "Video over 10 GB: will be shrunk (re-encoded)")
+    wont = agg(WONT_STATES)
+    wont = {"count": wont["count"] - will_fix["count"], "bytes": wont["bytes"] - will_fix["bytes"]}
     return {
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "total_files": total_n, "total_bytes": total_b,
@@ -118,7 +132,8 @@ def summary(db: Database) -> dict[str, Any]:
         "remaining": agg(REMAINING_STATES),
         "ready": agg(("ready",)),
         "duplicates": agg(("duplicate",)),
-        "wont_upload": agg(WONT_STATES),
+        "wont_upload": wont,
+        "will_fix": will_fix,
         "needs_fix": agg(("needs_fix",)),
         "by_reason": by_reason,
         "flags": {k: {"count": v, "label": FLAGS.get(k, k)} for k, v in flag_counts.items()},
@@ -188,7 +203,7 @@ def list_files(
 
 CSV_COLUMNS = ["status", "reason", "explanation", "flags", "full_path", "size_bytes", "size",
                "kind", "capture_date", "date_source", "width", "height", "duration_s",
-               "duplicate_of", "missing", "excluded", "last_error"]
+               "duplicate_of", "missing", "excluded", "last_error", "google_media_item_id", "google_photos_link"]
 
 
 def _report_rows(db: Database):  # type: ignore[no-untyped-def]
@@ -218,7 +233,13 @@ def _csv_row(r: Any) -> list[Any]:
     return [r["status"], r["reason"] or "", expl, ";".join(flags), full_path(r), r["size"],
             human_bytes(r["size"]), r["media_kind"], r["capture_date"] or "", r["date_source"] or "",
             r["width"] or "", r["height"] or "", f"{r['duration']:.1f}" if r["duration"] else "",
-            dup, r["missing"], r["is_excluded"], r["last_error"] or ""]
+            dup, r["missing"], r["is_excluded"], r["last_error"] or "", r["media_item_id"] or "",
+            google_link(r["media_item_id"])]
+
+
+def google_link(media_item_id: str | None) -> str:
+    """Where an uploaded item opens in Google Photos (same form as the API's productUrl)."""
+    return f"https://photos.google.com/lr/photo/{media_item_id}" if media_item_id else ""
 
 
 def export_csv(db: Database, dest: Path | None = None) -> Path:
@@ -266,7 +287,9 @@ def export_html(db: Database, dest: Path | None = None) -> Path:
             ("Ready to upload", s["ready"]["count"], s["ready"]["bytes"]),
             ("Already uploaded", s["uploaded"]["count"], s["uploaded"]["bytes"]),
             ("Duplicates (skipped, saves space)", s["duplicates"]["count"], s["duplicates"]["bytes"]),
-            ("Won't upload / needs fixing", s["wont_upload"]["count"], s["wont_upload"]["bytes"]),
+            ("Videos over 10 GB that will be split/shrunk and uploaded", s["will_fix"]["count"],
+             s["will_fix"]["bytes"]),
+            ("Won't upload", s["wont_upload"]["count"], s["wont_upload"]["bytes"]),
             ("Excluded folders", s["excluded"]["count"], s["excluded"]["bytes"])]
     for label, n, b in rows:
         out.append(f"<tr><td>{e(label)}</td><td class='num'>{n:,}</td><td class='num'>{human_bytes(b)}</td></tr>")

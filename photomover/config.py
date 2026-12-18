@@ -231,6 +231,8 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "use_mtime_fallback": False,  # treat file modified time as the capture date when nothing else
     "min_dimension": MIN_DIMENSION,
     "work_dir": "",  # empty = default ~/PhotoMover/work
+    # Start uploading files the scan has finished with while it keeps going (off = scan first).
+    "upload_during_scan": False,
     # albums & order
     "album_mode": "folders",  # folders | flat
     "upload_order": "small_first",  # small_first (photos small->large, then videos) | by_folder
@@ -245,7 +247,9 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "max_attempts": 8,
     "daily_request_limit": REQUESTS_PER_DAY,
     # fixes
-    "date_fix": "fix",  # fix (write date into a copy) | as_is
+    # as_is (default): files go up byte-identical, so Google recognizes ones already in the library.
+    # fix: write a date found in the file/folder name into a copy (a new file to Google).
+    "date_fix": "as_is",
     "write_year_only_dates": True,
     "big_video_action": "split",  # split | reencode | skip
     "reencode_quality": 60,

@@ -232,3 +232,32 @@ old behaviour stays (re-upload, possible duplicates); a check costs one request 
 * Buttons carry an action name and read the current state when clicked, so a button kept across the
   once-a-second refresh never acts on old data. Problem banners (drive missing, sign-in, Google
   storage) show in both views; the exiftool tip and the technical "job finished" toasts only in detailed.
+
+## Upload while scanning (setting, off by default)
+* Requested by the user for a demo with a 2 TB drive of mostly photos: the scan's cost is per file
+  (about 20 files a second for exiftool), so 400,000 photos take hours before the first upload.
+* An upload may start while a scan runs (never the other way round: a rescan could rewrite a file
+  that is being sent). While the scan runs, the uploader only takes files that are already analyzed,
+  in folders whose listing is complete, and whose exact size no other file in the ledger has. Only
+  same-size files can be duplicates, so those wait for the fingerprint step. Result: the same files
+  go up as with scan-then-upload, nothing twice.
+* Albums are planned incrementally during the scan (only additions: no renames, no removals, so it
+  can't race with album creation); at most 1/6 of the time, at least every 10 s.
+* Known limit: with several drives, a file on a drive not listed yet can be an exact duplicate of
+  one already sent. Google then recognizes the second copy (no extra storage) and the second file
+  is marked a duplicate when the scan finishes.
+* The scan's Live Photo flag update is now compare-and-set, so it can't overwrite a flag the upload
+  wrote meanwhile.
+
+## Dates: "Upload as is" is now the default
+* Requested by the user after a test run on a library partly in Google Photos already: a date-fixed
+  copy is a new file, so Google can't match it to the photo it already has and keeps both.
+  The spec asks for date fixes in copies; they stay available (opt-in), and still never touch the
+  original.
+* Cleanup aid: "Gather them in one album" adds the uploaded date-fixed copies to an app-created
+  album (allowed: they are items this app created). Photo Mover never deletes from Google Photos
+  (spec rule 2); the user bins them there. The CSV report has the media item id and link per file.
+
+## Pre-flight wording
+* Videos over 10 GB are counted as "will be split" (or shrunk), not "won't upload", unless the big
+  video setting is Skip.

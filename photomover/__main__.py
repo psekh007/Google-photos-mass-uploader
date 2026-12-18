@@ -59,7 +59,8 @@ def _print_summary(db: Any) -> None:
         ("Ready to upload", s["ready"]["count"], s["ready"]["bytes"]),
         ("Already uploaded", s["uploaded"]["count"], s["uploaded"]["bytes"]),
         ("Duplicates skipped", s["duplicates"]["count"], s["duplicates"]["bytes"]),
-        ("Won't upload / needs fix", s["wont_upload"]["count"], s["wont_upload"]["bytes"]),
+        ("Videos over 10 GB (to split)", s["will_fix"]["count"], s["will_fix"]["bytes"]),
+        ("Won't upload", s["wont_upload"]["count"], s["wont_upload"]["bytes"]),
         ("In excluded folders", s["excluded"]["count"], s["excluded"]["bytes"]),
     ]
     for label, n, b in rows:
