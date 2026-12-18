@@ -11,6 +11,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -62,25 +63,26 @@ def _zip(stage: Path, out: Path, extra: dict[str, tuple[str, int]], folder: str 
     """Zip the staged app (keeping the executable bits) plus extra text files."""
     pre = folder + "/" if folder else ""
     out.unlink(missing_ok=True)
+    now = time.localtime()[:6]  # not 1980: Finder sorts by date, and a 1980 app hides at the bottom
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         if folder:
-            zi = zipfile.ZipInfo(pre)
+            zi = zipfile.ZipInfo(pre, now)
             zi.external_attr = (0o40755 << 16) | 0x10
             z.writestr(zi, b"")
         for p in sorted(stage.rglob("*")):
             rel = pre + p.relative_to(stage).as_posix()
             if p.is_dir():
-                zi = zipfile.ZipInfo(rel + "/")
+                zi = zipfile.ZipInfo(rel + "/", now)
                 zi.external_attr = (0o40755 << 16) | 0x10
                 z.writestr(zi, b"")
                 continue
-            zi = zipfile.ZipInfo(rel)
+            zi = zipfile.ZipInfo(rel, now)
             mode = 0o755 if (p.stat().st_mode & 0o111) else 0o644
             zi.external_attr = (0o100000 | mode) << 16
             zi.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(zi, p.read_bytes())
         for name, (text, mode) in extra.items():
-            zi = zipfile.ZipInfo(pre + name)
+            zi = zipfile.ZipInfo(pre + name, now)
             zi.external_attr = (0o100000 | mode) << 16
             zi.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(zi, text)
