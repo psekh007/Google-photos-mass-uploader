@@ -174,12 +174,12 @@ def add_source(db: Database, folder: str, allow_inside_home: bool = False) -> Ad
         sid = int(cur.lastrowid or 0)
     note = ""
     if vol.uuid_kind == "fallback":
-        note = " (this drive has no volume UUID; it is identified by name and size instead)"
+        note = " This drive has no volume ID, so it is recognised by its name and size instead."
     if vol.internal:
         note += " Note: this folder is on the Mac's internal disk."
-    db.event("source_added", f"Added {p} on volume {vol.name} [{vol.fs_type}]{note}", source_id=sid,
+    db.event("source_added", f"Added {p} on volume {vol.name} [{vol.fs_type}].{note}", source_id=sid,
              data={"uuid": vol.uuid, "uuid_kind": vol.uuid_kind})
-    return AddResult(True, f"Added {p}{note}", sid)
+    return AddResult(True, f"Added {p}.{note}", sid)
 
 
 def _is_under(a: str, b: str) -> bool:
