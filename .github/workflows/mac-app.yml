@@ -41,7 +41,7 @@ jobs:
           PM_NO_PAUSE=1 bash "$APP_DIR/Photo Mover.command" --background --no-browser
           URL=$(cat ~/PhotoMover/app.url)
           TOKEN=${URL##*t=}
-          BASE=${URL%%/?*}
+          BASE=${URL%%/\?*}
           sleep 3
           curl -fsS -H "X-PM-Token: $TOKEN" "$BASE/api/state" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['background'] is True; print('server ok', d['version'], 'tools', d['tools'])"
           ls -la ~/Library/LaunchAgents/ || true
@@ -62,7 +62,7 @@ jobs:
 
       - name: Quit from inside the app
         run: |
-          URL=$(cat ~/PhotoMover/app.url); TOKEN=${URL##*t=}; BASE=${URL%%/?*}
+          URL=$(cat ~/PhotoMover/app.url); TOKEN=${URL##*t=}; BASE=${URL%%/\?*}
           curl -fsS -X POST -H "X-PM-Token: $TOKEN" -H "Content-Type: application/json" -d '{}' "$BASE/api/shutdown"
           for i in $(seq 1 30); do [ -f ~/PhotoMover/app.url ] || break; sleep 1; done
           test ! -f ~/PhotoMover/app.url
