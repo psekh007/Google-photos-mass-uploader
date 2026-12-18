@@ -366,6 +366,16 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-18 ~11:00 (build session).** The drive fix (f4bb1ca) was confirmed on WSL.
+  - The concurrent-write 429 re-armed at ~09:28 right after ONE 2.76 GB create, about 150 GB
+    into the day. It was still active at 10:56 on the last 3 parts (~21.8 GB).
+  - Episodes so far: 02:08 (~5.7 h), 08:12, 09:28.
+  - Working theory: a rolling volume budget per user (rclone users report ~50–60 GB/day),
+    not just bursts. BigVideoPace halves on each episode (20 → 10 → 5 GB/h).
+  - Waiting for the `google_limit_over` time from this episode. If it lasts many hours again,
+    consider a daily GB budget (for example 50–100 GB per 24 h) on top of the hourly pace, and
+    show the user a realistic finish date for video-heavy libraries.
+
 - **2026-12-18 afternoon (build session).** WSL blocker fixed: "Plug in your drive" appeared
   although /mnt/c and /mnt/d were mounted.
   - Cause: the non-Mac fallback drive id hashes `mount|st_dev`, and the WSL VM restart gave
