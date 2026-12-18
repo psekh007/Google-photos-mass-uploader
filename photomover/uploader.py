@@ -1705,9 +1705,10 @@ class Uploader:
                 busy = "concurrent write" in f"{e.args[0]} {e.detail}".lower()
                 if not self._create_rate_since:
                     self._create_rate_since = time.monotonic()
-                    if busy:
+                    ongoing = bool(self.db.get_kv("google_limit_since"))  # kept across restarts
+                    if busy and not ongoing:  # a restart mid-episode is not a new episode
                         self.pace.slow_down()
-                    if not self.db.get_kv("google_limit_since"):  # kept across restarts
+                    if not ongoing:
                         self.db.set_kv("google_limit_since", time.time())
                 # Everything Google said, so a long limit can be understood from the log.
                 log.warning("Google is limiting new items (HTTP %s, %s: %s); next try in %ds; batch: %s",
@@ -1928,6 +1929,11 @@ class BigVideoPace:
     START_GB, MIN_GB, MAX_GB, STEP_GB = 20.0, 2.0, 60.0, 5.0
     CALM_HOURS = 3.0
     WINDOW_S = 3600.0
+    # For the time-left estimate only (never for the pace itself): what Google really let in
+    # per day over the long run, gaps included. Windows test: ~55 GB in 14.5 h after the first
+    # limit. Until our own run has 6 hours of history since its first limit, assume this.
+    ESTIMATE_GB_PER_DAY = 80.0
+    ESTIMATE_MIN_HOURS = 6.0
 
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -1961,6 +1967,9 @@ class BigVideoPace:
         with self._lock:
             rec = self._recent() + [[time.time(), float(nbytes)]]
             self.db.set_kv("big_video_recent", rec)
+            if self.db.get_kv("big_video_first_limit"):
+                self.db.set_kv("big_video_bytes_since_limit",
+                               float(self.db.get_kv("big_video_bytes_since_limit") or 0) + float(nbytes))
             calm_since = float(self.db.get_kv("big_video_calm_since") or time.time())
             if not self.db.get_kv("big_video_calm_since"):
                 self.db.set_kv("big_video_calm_since", calm_since)
@@ -1971,11 +1980,28 @@ class BigVideoPace:
                 log.info("Large videos: Google has kept up for a while; now up to %.0f GB per hour",
                          min(self.MAX_GB, rate + self.STEP_GB))
 
+    def realistic_gb_per_hour(self, now: float | None = None) -> float:
+        """Long-run GB per hour of large videos, counting the hours Google blocks them."""
+        now = time.time() if now is None else now
+        try:
+            first = float(self.db.get_kv("big_video_first_limit") or 0)
+            done = float(self.db.get_kv("big_video_bytes_since_limit") or 0)
+        except (TypeError, ValueError):
+            first = done = 0.0
+        hours = (now - first) / 3600 if first else 0.0
+        if hours >= self.ESTIMATE_MIN_HOURS:
+            seen = max(0.5, done / 1e9 / hours)
+        else:
+            seen = self.ESTIMATE_GB_PER_DAY / 24
+        return min(self.rate_gb(), seen)
+
     def slow_down(self) -> float:
         with self._lock:
             rate = max(self.MIN_GB, self.rate_gb() / 2)
             self.db.set_kv("big_video_gb_per_hour", rate)
             self.db.set_kv("big_video_calm_since", time.time())
+            if not self.db.get_kv("big_video_first_limit"):
+                self.db.set_kv("big_video_first_limit", time.time())
             log.warning("Large videos: Google asked to slow down; now at most %.0f GB per hour", rate)
             return rate
 
@@ -2028,7 +2054,7 @@ def time_left(db: Database, progress: dict[str, Any], quota: dict[str, Any],
     if speed > 0:
         parts["speed"] = rem / speed
     big = int(progress.get("big_remaining_bytes") or 0)
-    rate = BigVideoPace(db).rate_gb()
+    rate = BigVideoPace(db).realistic_gb_per_hour(now)
     if big:
         parts["pace"] = big / (rate * 1e9) * 3600
     chunk = int(db.get_settings().get("chunk_mb", 256)) * 1024 * 1024
@@ -2048,13 +2074,29 @@ def time_left(db: Database, progress: dict[str, Any], quota: dict[str, Any],
     secs = parts[by]
     return {"seconds": round(secs), "finish_at": now + secs, "by": by,
             "rate_gb_per_hour": rate, "big_bytes": big, "quota_days": round(reqs / limit, 1),
-            "google_pause": bool(upload and upload.get("phase") == "waiting_google")}
+            "google_pause": bool(upload and (upload.get("phase") == "waiting_google" or upload.get("limit")))
+            or bool(db.get_kv("google_limit_since"))}
 
 
 def eta_seconds(remaining_bytes: int, speed_bps: float) -> float | None:
     if speed_bps <= 0:
         return None
     return remaining_bytes / speed_bps
+
+
+def _big_remaining(db: Database, s: dict[str, Any]) -> int:
+    """Bytes of large items still to add: a split video's pieces already in Google don't count."""
+    big = int(s.get("big_remaining", {}).get("bytes", 0))
+    if not big:
+        return 0
+    try:
+        done = int(db.scalar(
+            "SELECT COALESCE(SUM(p.size),0) FROM parts p JOIN files f ON f.id=p.file_id "
+            "WHERE p.status IN ('done','verified') AND f.size >= 1000000000 "
+            f"AND f.status IN ({','.join(repr(x) for x in reports.REMAINING_STATES + ('needs_fix',))})") or 0)
+    except Exception:  # noqa: BLE001 - only an estimate
+        done = 0
+    return max(0, big - done)
 
 
 def progress_numbers(db: Database, summary: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2066,7 +2108,7 @@ def progress_numbers(db: Database, summary: dict[str, Any] | None = None) -> dic
     pct = (100.0 * up["bytes"] / total) if total else 0.0
     return {"uploaded_bytes": up["bytes"], "uploaded_files": up["count"], "remaining_bytes": rem["bytes"] + nf["bytes"],
             "remaining_files": rem["count"] + nf["count"], "total_bytes": total,
-            "big_remaining_bytes": int(s.get("big_remaining", {}).get("bytes", 0)),
+            "big_remaining_bytes": _big_remaining(db, s),
             "percent": round(pct, 2) if total else 0.0,
             # Big videos still waiting to be split count as left to do (e.g. ffmpeg was missing and
             # has been installed since), unless the user chose to skip them.

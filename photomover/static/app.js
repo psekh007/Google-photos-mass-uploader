@@ -585,7 +585,7 @@ function leftText(t) {
   const when = t.seconds > 20 * 3600 ? f.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })
     : f.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   let out = `About ${roughDur(t.seconds)} left (finishing around ${when})`;
-  if (t.by === "pace") out += `; Google accepts about ${Math.round(t.rate_gb_per_hour)} GB of large videos per hour, and that sets the pace`;
+  if (t.by === "pace") out += `; Google lets in only about ${Math.max(1, Math.round(t.rate_gb_per_hour * 24))} GB of very large videos a day (a limit on Google's side), and that sets the pace`;
   else if (t.by === "quota") out += "; Google's daily limit on requests sets the pace, and Photo Mover continues by itself each day";
   out += ".";
   if (t.google_pause) out += " Add however long Google's current pause lasts.";
@@ -603,7 +603,7 @@ function prepText(up) {
       (next > 1 ? `next check in ${hdur(next)}.` : "checking now."));
   }
   const q = up && up.pacing;
-  if (q) out.push(`Google accepts about ${Math.round(q.rate_gb_per_hour)} GB of large videos per hour, so they are added gradually: ${hb(q.waiting_bytes)} waiting, about ${hdur(q.eta_s)}.`);
+  if (q) out.push(`${hb(q.waiting_bytes)} of large videos are uploaded and waiting for Google to add them.`);
   return out.join(" ");
 }
 const STAGE = { preparing: "preparing", fixing_date: "writing date", splitting: "making piece", reading: "uploading",
@@ -812,7 +812,7 @@ function renderPlan(p) {
   row("Google requests", `${hn(e.requests.total)} in total (uploads ${hn(e.requests.uploads)}, album adds ${hn(e.requests.batch_create)}, new albums ${hn(e.requests.albums)}, verify ${hn(e.requests.verify)})`);
   row("Daily limit", `${hn(e.requests.daily_limit)} requests per day → ${e.quota_days <= 1 ? "fits in one day" : "about " + Math.ceil(e.quota_days) + " days"} of Google's limit`);
   row("Upload speed", sp && sp.bytes_per_s ? `${hb(sp.bytes_per_s)}/s (tested ${new Date(sp.at).toLocaleString()})` : (p.speed_error ? "Speed test failed: " + p.speed_error : "Not tested"));
-  row("Estimated time", e.estimated_seconds !== null && e.estimated_seconds !== undefined ? (e.estimated_seconds < 60 ? "under a minute" : "about " + hdur(e.estimated_seconds)) + (e.quota_days > 1 ? " (limited by Google's daily request limit; it continues automatically each day)" : "") : "Unknown until the speed test runs");
+  row("Estimated time", e.estimated_seconds !== null && e.estimated_seconds !== undefined ? (e.estimated_seconds < 60 ? "under a minute" : "about " + hdur(e.estimated_seconds)) + (e.quota_days > 1 ? " (limited by Google's daily request limit; it continues automatically each day)" : "") + (e.big_video_seconds > 3600 && e.big_video_seconds >= (e.estimated_seconds || 0) * 0.9 ? ` (${hb(e.big_video_bytes)} of very large videos: Google lets these in only slowly, so they set the pace)` : "") : "Unknown until the speed test runs");
   row("Google storage", st.message || "—", st.state === "short" ? "errtext" : st.state === "tight" ? "warntext" : "");
   el.append(t, h("div", { class: "small muted" }, "Dry run from " + new Date(p.generated_at).toLocaleString()));
 }
@@ -924,7 +924,8 @@ function simpleModel(d) {
       m.ringOpts.busy = true;
       m.msg = "Google Photos has asked Photo Mover to slow down for a while. This is a normal Google limit after a lot of " +
         "videos, and it lifts by itself, often within a few hours. Photo Mover keeps checking automatically and continues the " +
-        "moment Google is ready. You don't need to do anything, and nothing is lost." +
+        "moment Google is ready. This is a limit on Google's side for very large videos: nothing is wrong with this " +
+        "computer, the internet or your files. You don't need to do anything, and nothing is lost." +
         (d.background ? " You can close this window." : "");
       m.hint = `Waiting ${hdur(now - L.since)} so far · checked with Google ${hn(L.tries)} time${L.tries === 1 ? "" : "s"} · ` +
         `last check ${hdur(now - L.last_try)} ago · ` + (next > 1 ? `next check in ${hdur(next)}` : "checking now…") +
@@ -934,6 +935,7 @@ function simpleModel(d) {
     if (ph === "pacing") {
       m.ringOpts.busy = true;
       m.msg = "Photo Mover is adding the large videos a little at a time, because Google only accepts so many per hour. " +
+        "This is a limit on Google's side, not a problem with this computer or the internet. " +
         "It keeps going by itself; you don't need to do anything.";
     }
     if (job.running && job.kind === "scan") {

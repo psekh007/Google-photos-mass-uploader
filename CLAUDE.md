@@ -336,7 +336,7 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 - The simple view's step cards were squeezed on the tester's Windows Chrome even at about
   1100 px, which could not be reproduced at default font sizes. They now stack using a
   **container query in em** (`.s-steps-wrap`, 52em), so larger text or zoom stacks them too.
-  The cards use flex, with the badge at a fixed 34 px. Waiting for the tester to confirm.
+  The badge now sits in a fixed 68 px left column (absolute). Confirmed fixed on Chrome 159.
 - In background mode, "Photo Mover 0.1.0 starting" is logged twice (launcher plus server).
   This is expected.
 
@@ -367,6 +367,35 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 9. Optional: a menu-bar status item for the Mac app.
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-18 ~17:00 (build session). Honest estimate for large videos.** Tester at 16:40:
+  parts 3 and 8 still blocked, 3.5 h since the 13:06 clear. Since the first 429 at 02:08,
+  only ~55 GB of big video went in over 14.5 h. Everything else (~100 GB, 3,600+ files) went
+  in without trouble.
+  - `BigVideoPace.realistic_gb_per_hour()` is used **for estimates only**. The pace itself is
+    unchanged. It records kv `big_video_first_limit` (time of the first concurrent-write
+    episode) and `big_video_bytes_since_limit`. From 6 h after the first limit it uses the
+    observed GB/h, gaps included. Before that it assumes `ESTIMATE_GB_PER_DAY` = 80. It is
+    capped by the current pace.
+  - `time_left()` and `planner.estimate()` (new `big_video_bytes` and `big_video_seconds`,
+    included in `estimated_seconds`) use it. The pre-upload estimate row says when very large
+    videos set the pace.
+  - UI text: the pace reason now reads "Google lets in only about N GB of very large videos a
+    day (a limit on Google's side)". The waiting and pacing cards say plainly that nothing is
+    wrong with the computer, the internet or the files.
+  - Order: big videos already go last (`_order_sql`: photos, then videos by size band; ≥1 GB
+    is the last band). No change needed.
+  - Tests: `test_time_left_uses_what_google_really_let_in`.
+  - Tester on eb54c89 (16:43) reported, now fixed: (1) the "Google accepts about N GB…"
+    clause appeared twice; the pacing line now only says "X of large videos are uploaded and
+    waiting for Google to add them". (2) The estimate said 7 h while only 13.9 GB was left:
+    `big_remaining_bytes` counted whole split files. `_big_remaining()` now subtracts pieces
+    already done. (3) "Add however long Google's current pause lasts" was missing outside
+    waiting_google; it now also shows while kv `google_limit_since` is set. (4) A restart
+    mid-episode halved the pace again (8 → 4). `slow_down()` now runs only when no episode
+    is recorded in `google_limit_since`. Test:
+    `test_restart_during_a_google_limit_does_not_halve_the_pace_again`.
+  - The step-card badge fix is confirmed on the tester's Chrome 159.
 
 - **2026-12-18 ~16:00 (build session).** Overall time-left estimate, and a step-card badge fix.
   - `uploader.time_left()` (called in `app.build_state`, key `time_left`) takes the slowest of

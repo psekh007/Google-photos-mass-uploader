@@ -321,6 +321,16 @@ def test_time_left_counts_speed_pace_and_daily_limit(db):
     assert uploader.time_left(db, {**prog, "done": True}, quota, up, now=now) is None
 
 
+def test_time_left_uses_what_google_really_let_in(db):
+    pace = uploader.BigVideoPace(db)
+    # No history yet: assume the realistic daily amount, not the (higher) hourly pace.
+    assert pace.realistic_gb_per_hour() == pytest.approx(pace.ESTIMATE_GB_PER_DAY / 24)
+    pace.slow_down()  # first limit: from now on, count what goes in
+    db.set_kv("big_video_first_limit", time.time() - 10 * 3600)
+    pace.record(int(30e9))
+    assert pace.realistic_gb_per_hour() == pytest.approx(3.0, rel=0.01)  # 30 GB in 10 h, gaps included
+
+
 def test_concurrent_write_limit_explains_itself(db, fake, tmp_path, monkeypatch):
     from photomover.photos_api import ApiError
 
@@ -334,3 +344,16 @@ def test_concurrent_write_limit_explains_itself(db, fake, tmp_path, monkeypatch)
     assert "still busy with earlier uploads" in up.message and "next try at" in up.message
     info = up.limit_info()  # the screen's live "checked N times, next check in M min" line
     assert info and info["tries"] == 1 and info["next_try"] > info["last_try"]
+
+
+def test_restart_during_a_google_limit_does_not_halve_the_pace_again(db, fake, tmp_path, monkeypatch):
+    from photomover.photos_api import ApiError
+
+    monkeypatch.setattr(uploader.Uploader, "_create_sleep", lambda self, s: None)
+    a, c, _ = _setup(db, fake, tmp_path, per=1)
+    db.set_kv("big_video_gb_per_hour", 8.0)
+    db.set_kv("google_limit_since", time.time() - 3 * 3600)  # an episode already running before the restart
+    up = uploader.Uploader(db, c, a, keep_awake=False)
+    up._create_error(ApiError("rate", "Quota exceeded for quota 'concurrent write request'.",
+                              429, None, "RESOURCE_EXHAUSTED"))
+    assert uploader.BigVideoPace(db).rate_gb() == 8.0

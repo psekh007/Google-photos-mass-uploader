@@ -207,7 +207,7 @@ def estimate(db: Database, bytes_per_s: float | None = None) -> dict[str, Any]:
     settings = db.get_settings()
     chunk = int(settings.get("chunk_mb", 256)) * 1024 * 1024
     todo = todo_where(settings)
-    n_files = n_items = total_bytes = reqs = 0
+    n_files = n_items = total_bytes = reqs = big_bytes = 0
     per_album: dict[Any, int] = defaultdict(int)
     for r in db.query(f"SELECT f.size, f.status, f.reason, f.fix_action, f.album_id, f.bytes_sent "
                       f"FROM {JOIN} WHERE {ACTIVE} AND {todo}"):
@@ -216,6 +216,8 @@ def estimate(db: Database, bytes_per_s: float | None = None) -> dict[str, Any]:
         n_items += pieces
         left = max(0, int(r["size"]) - (int(r["bytes_sent"] or 0) if r["status"] == "uploading" else 0))
         total_bytes += left
+        if int(r["size"]) >= 1_000_000_000:
+            big_bytes += int(r["size"])
         if pieces > 1:
             reqs += sum(upload_requests(min(config.SPLIT_TARGET_BYTES, left), chunk) for _ in range(pieces))
         else:
@@ -230,6 +232,9 @@ def estimate(db: Database, bytes_per_s: float | None = None) -> dict[str, Any]:
     limit = int(settings.get("daily_request_limit") or config.REQUESTS_PER_DAY) - config.QUOTA_RESERVE
     quota_days = (total_reqs + verify_calls) / max(1, limit)
     secs = total_bytes / bytes_per_s if bytes_per_s else None
+    # Google lets very large videos in only slowly (see uploader.BigVideoPace).
+    from .uploader import BigVideoPace
+    big_secs = big_bytes / (BigVideoPace(db).realistic_gb_per_hour() * 1e9) * 3600 if big_bytes else 0.0
     return {
         "files": n_files, "items": n_items, "bytes": total_bytes,
         "requests": {"uploads": reqs, "batch_create": create_calls, "albums": new_albums,
@@ -238,7 +243,10 @@ def estimate(db: Database, bytes_per_s: float | None = None) -> dict[str, Any]:
         "bytes_per_s": bytes_per_s,
         "upload_seconds": secs,
         # The real duration is whichever is slower: the connection, or Google's daily request limit.
-        "estimated_seconds": max(secs or 0, (math.ceil(quota_days) - 1) * 86400 if quota_days > 1 else 0) or secs,
+        "big_video_bytes": big_bytes,
+        "big_video_seconds": round(big_secs),
+        "estimated_seconds": max(secs or 0, big_secs,
+                                 (math.ceil(quota_days) - 1) * 86400 if quota_days > 1 else 0) or secs,
     }
 
 
