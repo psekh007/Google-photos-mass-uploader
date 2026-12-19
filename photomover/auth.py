@@ -423,8 +423,19 @@ class AuthManager:
                 if err in ("invalid_grant", "unauthorized_client", "invalid_client"):
                     self._refresh_cache = None  # re-read the Keychain next time (maybe signed in again)
                     first = self.last_error is None
-                    self.last_error = ("Google sign-in expired or was revoked. Sign in again (if this keeps "
-                                       "happening, personal account: publish the app; Workspace: Audience 'Internal'. How to set up Google, step 3).")
+                    # Google's own reason (no token in it) tells a revoked/expired token from a
+                    # Workspace "sign in again every N hours" rule (error_subtype invalid_rapt).
+                    sub = str(data.get("error_subtype") or "")
+                    log.warning("Google refused to refresh the sign-in: %s %s %s", err, sub,
+                                str(data.get("error_description") or "")[:200])
+                    if sub == "invalid_rapt":
+                        self.last_error = ("Google asks for a new sign-in: your Workspace requires signing in "
+                                           "again regularly. Sign in again. To stop it, the Workspace admin can "
+                                           "exempt Photo Mover (How to set up Google, step 5).")
+                    else:
+                        self.last_error = ("Google sign-in expired or was revoked. Sign in again (if this keeps "
+                                           "happening, personal account: publish the app; Workspace: Audience "
+                                           "'Internal'. How to set up Google, step 3).")
                     if first:
                         self.db.event("signed_out", self.last_error, level="error")
                     raise AuthError("signed_out", self.last_error)

@@ -158,6 +158,9 @@ later says the key is invalid after a long break, repeat this step.</div>
   <li>Find <b>Google Photos</b>. It must be <b>ON for everyone</b> (or ON for the group the account is in). Click it to change.</li>
   <li>If the organization blocks apps it doesn't trust: <b>Security → Access and data control → API controls</b>,
     tick <b>Trust internal, domain-owned apps</b>.</li>
+  <li>If Photo Mover keeps asking to sign in again after a short time: <b>Security → Access and data control →
+    Google Cloud session control</b>. Set the reauthentication policy to <b>Never require reauthentication</b>, or tick
+    <b>Exempt trusted apps</b> and mark Photo Mover as trusted under API controls (step 5, point 3).</li>
   <li>Changes can take a few minutes (rarely up to a day). Check by opening
     <a href="https://photos.google.com" target="_blank">photos.google.com</a> with the account: if Photos opens, it's on.</li>
 </ol>
@@ -202,6 +205,7 @@ on <a href="https://photos.google.com" target="_blank">photos.google.com</a>, th
 <tr><td>"Photos Library API has not been used in project … or it is disabled"</td><td>Step 2 (check the project picker says Photo Mover).</td></tr>
 <tr><td>"Google Photos is turned off for this account" / permission denied</td><td>Step 5 (Workspace).</td></tr>
 <tr><td>"Access blocked" / "admin policy" / "This app is blocked"</td><td>Step 5, point 3 (Workspace API controls).</td></tr>
+<tr><td>"your Workspace requires signing in again regularly" / sign-in drops after minutes or hours</td><td>Step 5, point 4 (Workspace session control).</td></tr>
 <tr><td>Photo Mover says "Sign in to continue" about a week after starting</td><td>Personal: the app is still in "Testing". Do step 3b, then sign in again. Workspace: check the Audience is Internal.</td></tr>
 <tr><td>The Mac asks whether "python" may use the Keychain</td><td>Click <b>Always Allow</b>: it's Photo Mover storing the sign-in securely.</td></tr>
 <tr><td>"Daily Google limit reached"</td><td>Normal for big libraries. Leave the Mac on: it continues by itself after the reset.</td></tr>

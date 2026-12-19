@@ -400,6 +400,11 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
   - Design kept (tester asked): after the person's own Stop/Quit there is no auto-continue; reopening
     shows "Ready to continue". Auto-resume is only for crashes, power loss and restarts.
   - USB-stick test not possible on the test Mac (owner); delivered as is.
+  - WSL tester (ab77555): sign-in dropped 10 min after login (refresh → invalid_grant). Cause unknown
+    (no Google reason was logged). Now the refresh failure logs Google's `error`/`error_subtype`/
+    `error_description` (no tokens), and `invalid_rapt` (Workspace "Google Cloud session control"
+    reauthentication rule) gets its own message pointing to the guide, step 5 point 4 (new). Test:
+    `test_workspace_reauth_rule_is_explained`. Full suite 491 passed.
 
 - **2026-12-19 (finishing session). Quit froze the app window on 885c165 → fixed (f845de2).**
   `Api.quit` ran on pywebview's main thread and called `win.destroy()` there, which waits on the main

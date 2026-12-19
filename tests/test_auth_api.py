@@ -111,6 +111,20 @@ def test_revoked_refresh_token_signs_out(db, fake):
     assert "sign in again" in a.status()["error"].lower()
 
 
+def test_workspace_reauth_rule_is_explained(db, fake, monkeypatch):
+    """WSL tester: sign-in dropped 10 min after login. A Workspace session-control rule answers
+    invalid_grant with error_subtype invalid_rapt; say so and point to the guide's fix."""
+    a = authm.AuthManager(db)
+    sign_in_with_fake(a, fake)
+    monkeypatch.setattr(authm.httpx, "post", lambda *x, **k: httpx.Response(
+        400, json={"error": "invalid_grant", "error_subtype": "invalid_rapt",
+                   "error_description": "reauth related error (invalid_rapt)"}))
+    with pytest.raises(authm.AuthError) as ei:
+        a.access_token(force_refresh=True)
+    assert ei.value.kind == "signed_out"
+    assert "Workspace requires signing in again" in a.status()["error"]
+
+
 def test_missing_scopes_detected(db, fake):
     fake.granted_scopes = [config.SCOPE_APPEND, "openid"]
     a = authm.AuthManager(db)
