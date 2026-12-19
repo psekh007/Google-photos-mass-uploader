@@ -51,7 +51,7 @@ class NeedSpace(Exception):
 
 
 WORK_SUBDIR = "PhotoMover-work"
-WORK_KINDS = ("datefix", "video")  # the only subfolders Photo Mover ever writes or cleans
+WORK_KINDS = ("datefix", "video", "motion")  # the only subfolders Photo Mover ever writes or cleans
 _WORK_FILE = re.compile(r"^\d+_")
 
 

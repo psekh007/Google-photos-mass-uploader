@@ -272,3 +272,27 @@ and the owner sets up Google on the client's laptop. Consequences:
   External + **Publish app** (in "Testing" Google ends sign-ins after 7 days), with the
   "Google hasn't verified this app → Advanced → Go to Photo Mover" step explained.
 - Delivery on a USB stick (avoids the "Open Anyway" block).
+
+## Live Photos go up as one motion photo (owner, 2026-12-19)
+
+iPhone Live Photos (a photo + a ~3 s .MOV with the same name) used to arrive in Google Photos as two
+separate items: Google can't pair them after upload and the Library API has no way to. The owner
+asked for each pair to be merged into one **Google motion photo** automatically, on by default, with
+a switch to turn it off (Settings → Fixes → "Live Photos as motion photos"). The tester proved that a
+motion photo uploaded through the same API calls Photo Mover uses plays as one in Google Photos.
+
+- Built in the work folder (`<work>/motion/<id>_<name>.MP.jpg`) and deleted once Google confirms it;
+  the originals on the drive are only read (spec rule 1).
+- HEIC photos become a full-resolution JPEG at quality 95 with 4:4:4 colour, keeping the ICC profile
+  and all EXIF (date, GPS, camera); orientation is set to 1 because the decoder already turned the
+  pixels upright. Quality 100 would roughly double the size with no visible gain. JPEG photos keep
+  their exact picture bytes; only their header gets the motion-photo XMP.
+- The video is copied into an MP4 container without re-encoding the picture (QuickTime inside a
+  motion photo isn't readable); audio is copied when it is AAC (iPhones), else converted to AAC.
+- Pairs: same folder, same name, one photo (HEIC/HEIF/JPG) + one video (MOV/MP4), video at most
+  100 MB and 10 s, and if both carry Apple's ContentIdentifier it must match. A photo that already is
+  a motion photo is never re-merged. Anything that can't be merged goes up as two files, as before.
+- Pairing happens when an upload starts (`motion.apply`), only for files not started yet; files
+  Google already has are never changed. Ledger: photo flag `motion_pair` → `motion_photo` when done;
+  video `skipped` / `in_motion_photo` (`duplicate_of` = the photo). Reports don't count those videos
+  as "won't upload".

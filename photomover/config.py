@@ -255,6 +255,9 @@ DEFAULT_SETTINGS: dict[str, object] = {
     # as_is (default): files go up byte-identical, so Google recognizes ones already in the library.
     # fix: write a date found in the file/folder name into a copy (a new file to Google).
     "date_fix": "as_is",
+    # iPhone Live Photos (photo + short .MOV): upload each pair as ONE Google motion photo (built in
+    # the work folder; the originals are never touched). Off = photo and video go up separately.
+    "motion_photos": True,
     "write_year_only_dates": True,
     "big_video_action": "split",  # split | reencode | skip
     "prepare_ahead_pieces": 2,  # video pieces split ahead of their turn (0 = only at their turn)

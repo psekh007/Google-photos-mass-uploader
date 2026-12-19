@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import config, fixers, journal, mac, planner, reports, scanner
+from . import config, fixers, journal, mac, motion, planner, reports, scanner
 from .auth import AuthError
 from .db import Database, now_iso
 from .photos_api import (
@@ -302,6 +302,10 @@ class Uploader:
         planner.plan_albums(self.db, incremental=self._scan_was_active)
         self._last_scan_plan = time.monotonic()
         self._recover()
+        try:
+            motion.apply(self.db, self.settings)  # Live Photo pairs -> one motion photo each
+        except Exception:
+            log.exception("Live Photo pairing failed; photos and videos go up separately")
         try:
             fixers.clean_orphans(self.db, self.settings)
         except Exception:
@@ -700,6 +704,8 @@ class Uploader:
 
     def _file_unit(self, r: dict[str, Any]) -> Unit | None:
         name = os.path.basename(r["relpath"])
+        if motion.PAIR_FLAG in (r.get("flags") or "").split(","):
+            name = motion.upload_name(r["relpath"])  # the same name on every run (lost-reply check)
         return Unit("file", r["id"], r["id"], r["source_id"], r["relpath"], name, r["album_id"], r["status"],
                     r, size=int(r["size"]))
 
@@ -796,6 +802,9 @@ class Uploader:
             if u.kind == "part":
                 u.stage = "preparing"
                 path = self._ensure_piece(u, src)
+            elif motion.PAIR_FLAG in (u.row.get("flags") or "").split(","):
+                u.stage = "preparing"
+                path = self._ensure_motion(u, src, root)
             elif fixers.needs_date_fix(u.row, self.settings):
                 u.stage = "preparing"
                 path = self._ensure_date_copy(u, src)
@@ -986,6 +995,34 @@ class Uploader:
         self._upd_file(u.id, upload_path=copy)
         u.row["upload_path"] = copy
         return copy
+
+    def _ensure_motion(self, u: Unit, src: str, root: Any) -> str:
+        """The Live Photo pair as one motion photo; if that can't be made, the photo itself (and the
+        video goes back to the queue to go up on its own, as before)."""
+        p = u.row.get("upload_path")
+        if p and os.path.exists(p):
+            return str(p)
+        v = motion.partner(self.db, u.id)
+        try:
+            if v is None:
+                raise fixers.FixError("its video is not in the list any more")
+            vsrc = str(root / v["relpath"])
+            if not os.path.exists(vsrc) or os.path.getsize(vsrc) != int(v["size"]):
+                raise fixers.FixError("its video changed on the drive")
+            path = motion.make(u.row, src, vsrc, self.settings, self._abort)
+        except (fixers.FixError, OSError, ValueError) as e:
+            if self._drive_gone(u):
+                raise
+            log.info("Live Photo %s not merged: %s", u.relpath, e)
+            motion.unpair(self.db, u.id, str(e))
+            u.row["flags"] = self.db.scalar("SELECT flags FROM files WHERE id=?", (u.id,)) or ""
+            u.row["upload_path"] = None
+            u.name = os.path.basename(u.relpath)
+            self._last_refill = 0.0  # pick the video up soon
+            return src
+        self._upd_file(u.id, upload_path=path)
+        u.row["upload_path"] = path
+        return path
 
     def _ensure_piece(self, u: Unit, src: str) -> str:
         assert u.part is not None
@@ -1831,7 +1868,9 @@ class Uploader:
             if u.kind == "file":
                 extra: dict[str, Any] = {}
                 if copy:
-                    extra = {"upload_path": None, "flags": _add_flag(u.row["flags"], "date_fixed")}
+                    merged = motion.PAIR_FLAG in (u.row.get("flags") or "").split(",")
+                    extra = {"upload_path": None,
+                             "flags": _add_flag(u.row["flags"], motion.DONE_FLAG if merged else "date_fixed")}
                 self.db.set_status(u.id, "done", reason=None, media_item_id=media_id, uploaded_at=now_iso(),
                                    upload_token=None, session_url=None, last_error=None, **extra)
                 if copy:

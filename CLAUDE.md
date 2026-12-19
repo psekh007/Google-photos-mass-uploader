@@ -373,7 +373,7 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
    - count Android motion photos and never send them through a date-fix copy (that would
      break them);
    - document it.
-4. Opt-in Live Photo → Motion Photo conversion, with a preview.
+4. ~~Live Photo → Motion Photo conversion~~ done (on by default, owner's choice).
 5. Opt-in enlarging of too-small photos (under 256 px), with a local thumbnail preview and
    checkboxes.
 6. Per-album "already in your library" reporting. Depends on the tester's finding about
@@ -384,6 +384,17 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 9. Optional: a menu-bar status item for the Mac app.
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-19 (finishing session). Live Photos → one Google motion photo (owner confirmed).**
+  New `photomover/motion.py` (see DECISIONS.md for every choice): setting `motion_photos` (default
+  on, Settings → Fixes); `motion.apply()` pairs at upload start; the worker builds the merged file via
+  `Uploader._ensure_motion` (falls back to two separate uploads on any problem, flag `motion_failed`);
+  upload name `<stem>.MP.jpg` derived from the flag so lost-reply checks match; work subfolder
+  `motion` added to `fixers.WORK_KINDS`; reports keep merged videos out of "won't upload". The tester
+  proved an API-uploaded motion photo plays in Google Photos. Tests: `tests/test_motion.py` (format,
+  EXIF/date kept, picture not re-encoded, originals untouched, existing motion photos left alone, end
+  to end on/off/fallback). Not yet tried with real iPhone files on the real Mac (pillow-heif decoding
+  of real HEICs, still-image-time track); a quick check with one real Live Photo is worth doing.
 
 - **2026-12-19 (finishing session). WSL end-of-run summary (ab77555): full PASS.** 3,690 files /
   181.2 GB on the trial folder: 3,640 verified (180.0 GB) incl. all 4 videos over 10 GB (8 pieces),

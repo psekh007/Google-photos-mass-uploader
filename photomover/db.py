@@ -100,6 +100,7 @@ REASONS = {
     "not_found_on_verify": "Uploaded, but Google could not find it during verification",
     "processing_failed": "Google could not process the video",
     "fix_failed": "Could not make the fixed copy",
+    "in_motion_photo": "Live Photo video: goes up inside its photo as one motion photo",
 }
 FLAGS = {
     "may_fail_type": "TIFF/BMP - may fail at Google",
@@ -119,6 +120,9 @@ FLAGS = {
     "matched_existing": "Google matched it to a copy already in the library",
     "in_fixed_copies_album": "Also added to the album \"Photo Mover - date-fixed copies\"",
     "create_recovered": "Already added by Google (its reply was lost); not uploaded again",
+    "motion_pair": "Live Photo: photo and video go up as one motion photo",
+    "motion_photo": "Uploaded as a motion photo (the photo with its Live Photo video)",
+    "motion_failed": "Could not be made into a motion photo; photo and video uploaded separately",
 }
 
 # --------------------------------------------------------------------------- schema

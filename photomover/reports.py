@@ -128,6 +128,14 @@ def summary(db: Database) -> dict[str, Any]:
                               else "Video over 10 GB: will be shrunk (re-encoded)")
     wont = agg(WONT_STATES)
     wont = {"count": wont["count"] - will_fix["count"], "bytes": wont["bytes"] - will_fix["bytes"]}
+    # Live Photo videos travel inside their photo (one motion photo): not "won't upload".
+    in_motion = {"count": 0, "bytes": 0}
+    for r in by_reason:
+        if r["reason"] == "in_motion_photo":
+            in_motion["count"] += r["count"]
+            in_motion["bytes"] += r["bytes"]
+            r["in_motion"] = True
+    wont = {"count": wont["count"] - in_motion["count"], "bytes": wont["bytes"] - in_motion["bytes"]}
     return {
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "total_files": total_n, "total_bytes": total_b,
@@ -139,6 +147,7 @@ def summary(db: Database) -> dict[str, Any]:
         "duplicates": agg(("duplicate",)),
         "wont_upload": wont,
         "will_fix": will_fix,
+        "in_motion_photo": in_motion,
         "needs_fix": agg(("needs_fix",)),
         "big_remaining": {"count": big_n, "bytes": big_b},
         "by_reason": by_reason,
@@ -166,7 +175,8 @@ def list_files(
     where = _ACTIVE
     params: list[Any] = []
     if category == "wont":
-        where += " AND f.status IN ('skipped','needs_fix') AND COALESCE(f.reason,'')<>'not_media'"
+        where += (" AND f.status IN ('skipped','needs_fix') "
+                  "AND COALESCE(f.reason,'') NOT IN ('not_media','in_motion_photo')")
     elif category == "wont_all":
         where += " AND f.status IN ('skipped','needs_fix')"
     elif category == "duplicate":
