@@ -22,6 +22,26 @@ class Api:
     """Called from the page (window.pywebview.api.*)."""
 
     _win: Any = None
+    _url: str = ""
+
+    def quit(self) -> bool:
+        """Quit from the window: ask the server to stop, then close the window at once, so the app
+        is gone from macOS right away (opening it again a second later must start it afresh, not
+        land on this closing window)."""
+        import urllib.parse
+        import urllib.request
+
+        try:
+            parts = urllib.parse.urlsplit(self._url)
+            token = urllib.parse.parse_qs(parts.query).get("t", [""])[0]
+            req = urllib.request.Request(f"{parts.scheme}://{parts.netloc}/api/shutdown", data=b"{}",
+                                         headers={"X-PM-Token": token, "Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=5).read()
+        except Exception:
+            log.warning("Could not ask Photo Mover to stop from the window", exc_info=True)
+            return False
+        self._destroy()
+        return True
 
     def close_window(self) -> bool:
         # After Quit: close the window right away instead of waiting for the watcher.
@@ -85,6 +105,7 @@ def run(url: str) -> int:
     win = webview.create_window(config.APP_NAME, url, js_api=api, width=1180, height=880,
                                 min_size=(700, 560), text_select=True)
     api._win = win
+    api._url = url
 
     def watch() -> None:
         # Quit inside Photo Mover stops the server: then close this window too.

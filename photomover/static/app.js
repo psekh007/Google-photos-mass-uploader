@@ -306,6 +306,11 @@ $("quit").onclick = (e) => guarded(e.target, async () => {
     : "Quit Photo Mover? Progress is saved and nothing is lost.";
   if (!confirm(q)) return;
   if (ES) ES.close();
+  // In the app window: the window itself stops Photo Mover and closes at once.
+  if (IN_APP() && window.pywebview.api.quit) {
+    document.body.innerHTML = "<main><h2>Photo Mover has stopped.</h2><p>Your progress is saved.</p></main>";
+    if (await window.pywebview.api.quit()) return;
+  }
   await api("/api/shutdown", { body: {} });
   document.body.innerHTML = "<main><h2>Photo Mover has stopped.</h2><p>Your progress is saved." + (IN_APP() ? "" : " You can close this tab.") + "</p></main>";
   if (IN_APP() && window.pywebview.api.close_window) { try { await window.pywebview.api.close_window(); } catch (err) { /* the window also closes by itself */ } }
@@ -1101,7 +1106,7 @@ function simpleModel(d) {
       m.title = "Almost there"; m.ring = 1; m.ringOpts = { done: true, icon: "cloud" };
       m.msg = `Everything is uploaded. Google is still preparing ${hn(v.processing)} video(s); that can take up to an hour.`;
       m.hint = "Photo Mover checks again by itself every 10 minutes while this page is open.";
-      m.acts.push(["verify", "Check now", true], ["pick", "Add more photos…", true]);
+      m.acts.push(["verify", "Check now", true], ["pick", "Add more photos…", true], ["scan", "Look for new photos", true]);
       autoRecheck(d);
       return m;
     }
@@ -1116,7 +1121,7 @@ function simpleModel(d) {
     }
     m.title = "Upload finished!"; m.ring = 1; m.ringOpts = { done: true, icon: "cloud" };
     m.msg = "One last step: let Photo Mover check with Google Photos that every file arrived.";
-    m.acts.push(["verify", "Check everything"], ["pick", "Add more photos…", true]);
+    m.acts.push(["verify", "Check everything"], ["pick", "Add more photos…", true], ["scan", "Look for new photos", true]);
     return m;
   }
   const again = pr && pr.uploaded_files > 0;

@@ -390,3 +390,23 @@ def test_pause_and_stop_are_quiet_while_google_limits_new_items(db, fake, tmp_pa
     up._stop.set()
     up._stop_why = "stopped"
     assert up._loop() == "stopped" and calls == []  # Stop doesn't try again either
+
+
+def test_video_google_keeps_calling_processing_counts_as_there_after_a_while(db, fake, tmp_path):
+    """Real Mac: two short videos stayed 'processing' in batchGet for hours although they played,
+    so the screen stayed on 'Almost there' for good."""
+    from photomover.photos_api import GetResult
+
+    a, c, _ = _setup(db, fake, tmp_path, per=2)
+    assert not _run(db, c, a)[0]
+    rows = db.query("SELECT id, media_item_id FROM files WHERE status='done' ORDER BY id")
+    assert len(rows) == 2
+    with db.write() as w:  # one created 3 h ago, one just now
+        w.execute("UPDATE files SET uploaded_at=? WHERE id=?", ("2000-01-01T00:00:00+00:00", rows[0]["id"]))
+    batch = [("file", r["id"], r["media_item_id"]) for r in rows]
+    results = [GetResult(r["media_item_id"], True, False, "PROCESSING") for r in rows]
+    counts = {"checked": 0, "verified": 0, "processing": 0, "missing": 0, "failed_processing": 0, "unknown": 0}
+    verify._apply(db, batch, results, counts)
+    assert counts["verified"] == 1 and counts["processing"] == 1
+    st = {r["id"]: r["status"] for r in db.query("SELECT id, status FROM files")}
+    assert st[rows[0]["id"]] == "verified" and st[rows[1]["id"]] == "done"

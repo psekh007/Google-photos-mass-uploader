@@ -2135,7 +2135,16 @@ def progress_numbers(db: Database, summary: dict[str, Any] | None = None) -> dic
     total = up["bytes"] + rem["bytes"] + nf["bytes"]
     # A split video still counts as one file to go, but its pieces already in Google are done bytes
     # (tester: "Still to go: 28.0 GB" when only 13.9 GB of pieces were left).
-    pieces = min(_pieces_done(db), rem["bytes"] + nf["bytes"])
+    pieces = _pieces_done(db)
+    # Files whose bytes are already with Google, waiting only to be added to their album (items
+    # are added 50 at a time): count their bytes as moved, so the ring moves during an upload
+    # (real Mac: it sat at 2.4% for a whole short run).
+    try:
+        pieces += int(db.scalar("SELECT COALESCE(SUM(size),0) FROM files WHERE status='uploaded_bytes' "
+                                "AND id NOT IN (SELECT file_id FROM parts)") or 0)
+    except Exception:  # noqa: BLE001 - only a progress figure
+        pass
+    pieces = min(pieces, rem["bytes"] + nf["bytes"])
     done_bytes = up["bytes"] + pieces
     pct = (100.0 * done_bytes / total) if total else 0.0
     return {"uploaded_bytes": done_bytes, "uploaded_files": up["count"],

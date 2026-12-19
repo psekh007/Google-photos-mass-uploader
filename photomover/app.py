@@ -135,7 +135,7 @@ class AppState:
     # computed by one caller at a time; others get the last answer meanwhile.
     def extra(self) -> dict[str, Any]:
         """Upload progress + verify summary (cached like the summary)."""
-        ttl = 10.0 if (self.uploading or self.jobs.running) else 20.0
+        ttl = 4.0 if self.uploading else (10.0 if self.jobs.running else 20.0)
         with self._lock:
             c = self._extra_cache
             if c and time.time() - c[0] < ttl:
@@ -158,7 +158,7 @@ class AppState:
                 self._extra_refresh.release()
 
     def summary(self, max_age: float | None = None) -> dict[str, Any]:
-        ttl = 6.0 if self.jobs.running else (10.0 if self.uploading else 30.0)
+        ttl = 6.0 if self.jobs.running else (4.0 if self.uploading else 30.0)
         if max_age is not None:
             ttl = min(ttl, max_age)
         with self._lock:

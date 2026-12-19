@@ -18,6 +18,25 @@ from .db import Database, now_iso
 from .photos_api import ApiError
 from .quota import QuotaExhausted
 
+# Real Mac: Google kept reporting two short videos as "processing" for hours although they played
+# in Google Photos. The item exists in the library either way, so after this long a video still
+# listed as processing counts as safely there (with a note), and the screen no longer waits on it.
+PROCESSING_GRACE_S = 2 * 3600
+
+
+def _age_s(iso: str | None) -> float:
+    import datetime as dt
+
+    if not iso:
+        return 0.0
+    try:
+        t = dt.datetime.fromisoformat(iso)
+    except ValueError:
+        return 0.0
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=dt.UTC)
+    return (dt.datetime.now(dt.UTC) - t).total_seconds()
+
 log = logging.getLogger("photomover.verify")
 
 
@@ -120,6 +139,16 @@ def _apply(db: Database, batch: list[tuple[str, int, str]], results: list[Any], 
                 else:
                     c.execute("UPDATE parts SET status='verified', verified_at=?, verify_note=NULL WHERE id=?",
                               (now, rid))
+            elif r.found and r.state in ("PROCESSING", "UNSPECIFIED") and _age_s(c.execute(
+                    f"SELECT uploaded_at FROM {'files' if kind == 'file' else 'parts'} WHERE id=?",
+                    (rid,)).fetchone()[0]) > PROCESSING_GRACE_S:
+                counts["verified"] += 1
+                note = "In Google Photos (Google still lists this video as processing)"
+                if kind == "file":
+                    db.set_status(rid, "verified", verified_at=now, verify_note=note)
+                else:
+                    c.execute("UPDATE parts SET status='verified', verified_at=?, verify_note=? WHERE id=?",
+                              (now, note, rid))
             elif r.found and r.state in ("PROCESSING", "UNSPECIFIED"):
                 counts["processing"] += 1
                 note = "Google is still processing this video; Verify again later"
