@@ -715,6 +715,12 @@ def create_app(st: AppState) -> FastAPI:
         st.uploader.resume()
         return {"ok": True}
 
+    @app.post("/api/upload/try-big-now")
+    async def api_upload_try_big_now() -> dict[str, Any]:
+        if not st.uploading:
+            raise HTTPException(409, "No upload is running.")
+        return {"ok": st.uploader.try_big_now()}
+
     @app.post("/api/upload/auto-cancel")
     async def api_upload_auto_cancel() -> dict[str, Any]:
         st.auto_resume_at = None

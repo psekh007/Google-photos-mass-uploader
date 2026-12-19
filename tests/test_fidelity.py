@@ -410,3 +410,24 @@ def test_video_google_keeps_calling_processing_counts_as_there_after_a_while(db,
     assert counts["verified"] == 1 and counts["processing"] == 1
     st = {r["id"]: r["status"] for r in db.query("SELECT id, status FROM files")}
     assert st[rows[0]["id"]] == "verified" and st[rows[1]["id"]] == "done"
+
+
+def test_try_now_lets_one_large_video_skip_the_pace(db, fake, tmp_path):
+    """Tester: the last 7.6 GB piece waited an hour for the pace with no way to try sooner."""
+    import types
+
+    a, c, _ = _setup(db, fake, tmp_path, per=1)
+    up = uploader.Uploader(db, c, a, keep_awake=False)
+    db.set_kv("big_video_gb_per_hour", 2.0)
+    up.pace.record(int(6.33e9))  # the hour's allowance is used up
+    big = types.SimpleNamespace(size=int(7.6e9), album_id=None, token_at=time.time(), key="p3")
+    up._create_q.append(big)
+    assert up._big_gated()
+    info = up.pacing_info()
+    assert info["gated"] and info["next_at"] > time.time()
+    sent = []
+    up._create_batch = lambda album, batch: sent.append([u.key for u in batch]) or True
+    assert up.try_big_now()
+    assert not up._big_gated()
+    up._create_worker()
+    assert sent == [["p3"]] and not up._try_big_now  # once only

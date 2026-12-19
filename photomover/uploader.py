@@ -151,6 +151,7 @@ class Uploader:
         self._create_rate_wait = 0.0
         self.pace = BigVideoPace(db)
         self._limit_tries = 0  # checks with Google while it limits new items (shown on screen)
+        self._try_big_now = False  # the person pressed "Try now": the next large video skips the pace once
         self._limit_last = 0.0
         self._limit_next = 0.0
         self._last_batch: list[Unit] = []  # the batch being sent (named in rate-limit log lines)
@@ -1379,8 +1380,19 @@ class Uploader:
                 ready.add(album)
         return ready
 
+    def try_big_now(self) -> bool:
+        """'Try now' on the pacing screen: send the next large video without waiting for the pace."""
+        with self._lock:
+            if not any(u.size >= BIG_CREATE_BYTES for u in self._create_q):
+                return False
+            self._try_big_now = True
+        self.db.event("pace_override", "Try now: adding the next large video without waiting")
+        return True
+
     def _big_gated(self) -> bool:
         """Only large videos are waiting to be added, and this hour's allowance is used up."""
+        if self._try_big_now:
+            return False
         with self._lock:
             if not self._create_q or any(u.size < BIG_CREATE_BYTES for u in self._create_q):
                 return False
@@ -1410,7 +1422,9 @@ class Uploader:
         if not waiting:
             return None
         rate = self.pace.rate_gb()
-        return {"rate_gb_per_hour": rate, "waiting_bytes": waiting,
+        gated = self._big_gated()
+        return {"rate_gb_per_hour": rate, "waiting_bytes": waiting, "gated": gated,
+                "next_at": time.time() + self.pace.next_room_in() if gated else None,
                 "eta_s": max(self.pace.next_room_in() if self._big_gated() else 0.0, waiting / (rate * 1e9) * 3600)}
 
     def _google_limiting(self) -> bool:
@@ -1461,7 +1475,8 @@ class Uploader:
                     if not big:
                         return
                     room = min(self.pace.allowance(), BIG_BATCH_MAX_BYTES)
-                    empty = self.pace.window_empty()
+                    empty = self.pace.window_empty() or self._try_big_now
+                    self._try_big_now = False
                     batch, total, album = [], 0, None
                     for u in big:  # in queue order, every item that still fits this hour
                         if batch and (u.album_id != album or len(batch) >= config.BATCH_CREATE_MAX_ITEMS):

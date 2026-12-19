@@ -943,6 +943,14 @@ function simpleModel(d) {
       m.msg = "Photo Mover is adding the large videos a little at a time, because Google only accepts so many per hour. " +
         "This is a limit on Google's side, not a problem with this computer or the internet. " +
         "It keeps going by itself; you don't need to do anything.";
+      const q = up.pacing;
+      if (q && q.gated && q.next_at) {
+        const at = new Date(q.next_at * 1000);
+        m.hint = `Next large video at about ${at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. ` +
+          "\"Try now\" sends it straight away, but adding large videos faster can make Google pause for hours." +
+          (d.time_left ? " " + leftText(d.time_left) : "");
+        m.acts.push(["trybig", "Try now", true]);
+      }
     }
     if (job.running && job.kind === "scan") {
       // Moving while still looking: the totals grow as more photos are found.
@@ -1288,6 +1296,10 @@ const SIMPLE_ACTS = {
   autocancel: async () => { await api("/api/upload/auto-cancel", { body: {} }); },
   pause: async () => { await api("/api/upload/pause", { body: {} }); },
   resume: async () => { await api("/api/upload/resume", { body: {} }); },
+  trybig: async () => {
+    const r = await api("/api/upload/try-big-now", { body: {} });
+    toast(r.ok ? "Sending the next large video to Google now." : "No large video is waiting right now.", 8000);
+  },
   upstop: async () => {
     if (!confirm("Stop moving photos? Everything moved so far is kept, and Continue picks up where it stopped.")) return;
     await api("/api/upload/stop", { body: {} });
