@@ -376,6 +376,33 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-19 ~00:20 (finishing session). Native launcher, built-in Google guide, tester fixes (b709f91).**
+  - Real Mac: macOS's relaunch right after Open Anyway failed 2 times in 3 with exit 127 *before
+    any script line ran*, and the bash start program ran under **Rosetta** (arch=x86_64). Fix:
+    `macapp/launcher.c` (universal arm64+x86_64, compiled by GitHub's Mac in mac-app.yml, committed
+    as `macapp/bin/PhotoMover`, sha256 c00853f3…0aa5). It runs `Contents/Resources/start.sh`
+    (= `macapp/PhotoMover`) with /bin/bash, after waiting up to 10 s for it to be readable (else a
+    box). **If you change launcher.c, download the new binary from the CI artifact and commit it.**
+    Docs also say "if nothing happens after Open Anyway, open it again". The client gets the app on
+    a **USB stick** (no quarantine, so no Open Anyway at all).
+  - The client uses their **own** Google account (owner): key can't be bundled; `expected_domain`
+    default is now empty. **Google setup guide built in**: `photomover/static/google-setup.html`,
+    served at `/google-setup` (no token), "How to set up Google" button on Connect Google Photos and
+    under Help, and "How to set up Google.html" in the zip. Covers personal accounts (External +
+    Publish app, else 7-day sign-in expiry; unverified-app warning) and Workspace. Error messages
+    cite its step numbers; SETUP.md is now a pointer.
+  - Reopen during the shutdown after Quit: `_launch_background` now waits for the lock (LOCK_WAIT_S
+    120) and starts afresh (before: gave up after 30 s). Quit itself is ~0.1 s in uvicorn.
+  - Windows tester (eb54c89): Pause kept retrying batchCreate every 600 s during the concurrent-write
+    limit, and Stop sent one more. Now `_google_limiting()` keeps paused/stopping quiet. "Still to go"
+    counted whole split files; `progress_numbers` now counts finished pieces as done bytes. Ready
+    card has "Look for new photos".
+  - Real Mac Part B passed fully: photos, albums, dates, MOVs play in Google Photos; Replace flow.
+  - Next on the real Mac (tester has instructions): fresh download of b709f91 → first launch,
+    `file` says Mach-O universal, launcher.log arch=arm64; 213 MB upload with close-window and
+    Quit+immediate-reopen; skim the guide against the current Google Cloud screens. No clean-up
+    until the owner says testing is over.
+
 - **2026-12-18 late night, cont. Part B real upload PASSED on the real Mac.** Sign-in survived a
   reinstall (Keychain token kept; no prompt seen). /Users/Shared test folder: 23 files listed
   and analysed in 2 s, 3 albums created, 23 files (5.5 MB) uploaded in 11 s, 0 failed. Fix
