@@ -376,10 +376,23 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-19 (finishing session). Real-Mac round on b709f91 + fixes (885c165).**
+  - PASSED on the real Mac: box on the FIRST launch after Open Anyway (exit-127 gone), native
+    launcher runs arm64 (Rosetta gone), 38 + 76 file uploads, close window mid-upload, guide opens
+    in the browser, albums/videos right in Google Photos.
+  - Fixed: (1) videos Google keeps calling "processing" (`verify.PROCESSING_GRACE_S` = 2 h after
+    `uploaded_at`, then verified with a note); (2) progress counts `uploaded_bytes` files' bytes and
+    caches refresh every 4 s while uploading; (3) Quit from the app window goes through `Api.quit`
+    (window.py): server told to stop, window closed at once, so LaunchServices doesn't route a quick
+    reopen to the dying instance; (4) Look for new photos on Almost there / Upload finished.
+  - Still untested: Quit in the middle of an upload, then continue (the test Mac uploads too fast;
+    use Settings → speed limit for that test).
+  - Windows tester (eb54c89): Google's concurrent-write block lasted ~8 h after the 13:06 clear,
+    ~2 h of silence did not clear it, then it lifted for big items too. Only part 3 is left.
+
 - **2026-12-19 (finishing session). "Add more photos…" on the finished screens** (owner request):
   Almost there / Upload finished / All done now offer "Add more photos…" (folder chooser, then an
-  automatic scan) and, on All done, "Look for new photos". **downloads/ still holds b709f91** on
-  purpose, while the Mac tester runs its round; rebuild the zips after that round.
+  automatic scan) and, on All done, "Look for new photos". Shipped in the downloads with the next entry's build.
 
 - **2026-12-19 ~00:20 (finishing session). Native launcher, built-in Google guide, tester fixes (b709f91).**
   - Real Mac: macOS's relaunch right after Open Anyway failed 2 times in 3 with exit 127 *before
