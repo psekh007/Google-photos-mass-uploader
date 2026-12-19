@@ -339,7 +339,13 @@ class Uploader:
         while True:
             if self._stop.is_set():
                 self._set_phase("stopping", "Stopping: saving progress")
-                self._flush_creates(force=True, final=True)
+                if self._google_limiting():
+                    # Google is refusing new items: don't ask again on the way out. They stay in
+                    # the ledger as uploaded and are added on the next run.
+                    if self._create_running():
+                        self._create_thread.join(timeout=600)  # type: ignore[union-attr]
+                else:
+                    self._flush_creates(force=True, final=True)
                 return self._stop_why
             self._sample_speed()
             self._update_rate()
@@ -1407,9 +1413,15 @@ class Uploader:
         return {"rate_gb_per_hour": rate, "waiting_bytes": waiting,
                 "eta_s": max(self.pace.next_room_in() if self._big_gated() else 0.0, waiting / (rate * 1e9) * 3600)}
 
+    def _google_limiting(self) -> bool:
+        """Google refused new items in this run and hasn't accepted any since."""
+        return bool(self._limit_tries or self._create_rate_since)
+
     def _maybe_flush_creates(self) -> None:
         if self._create_running() or self._big_gated():
             return
+        if self._pause.is_set() and self._google_limiting():
+            return  # paused means quiet: no more tries until Resume
         ready = self._ready_albums()
         if ready is None or ready:
             self._flush_creates(albums=ready)
@@ -2095,19 +2107,24 @@ def eta_seconds(remaining_bytes: int, speed_bps: float) -> float | None:
     return remaining_bytes / speed_bps
 
 
+def _pieces_done(db: Database, min_size: int = 0) -> int:
+    """Bytes of split videos' pieces already in Google, for files not finished yet."""
+    try:
+        return int(db.scalar(
+            "SELECT COALESCE(SUM(p.size),0) FROM parts p JOIN files f ON f.id=p.file_id "
+            "WHERE p.status IN ('done','verified') AND f.size >= ? "
+            f"AND f.status IN ({','.join(repr(x) for x in reports.REMAINING_STATES + ('needs_fix',))})",
+            (min_size,)) or 0)
+    except Exception:  # noqa: BLE001 - only an estimate
+        return 0
+
+
 def _big_remaining(db: Database, s: dict[str, Any]) -> int:
     """Bytes of large items still to add: a split video's pieces already in Google don't count."""
     big = int(s.get("big_remaining", {}).get("bytes", 0))
     if not big:
         return 0
-    try:
-        done = int(db.scalar(
-            "SELECT COALESCE(SUM(p.size),0) FROM parts p JOIN files f ON f.id=p.file_id "
-            "WHERE p.status IN ('done','verified') AND f.size >= 1000000000 "
-            f"AND f.status IN ({','.join(repr(x) for x in reports.REMAINING_STATES + ('needs_fix',))})") or 0)
-    except Exception:  # noqa: BLE001 - only an estimate
-        done = 0
-    return max(0, big - done)
+    return max(0, big - _pieces_done(db, 1000000000))
 
 
 def progress_numbers(db: Database, summary: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2116,8 +2133,13 @@ def progress_numbers(db: Database, summary: dict[str, Any] | None = None) -> dic
     up, rem = s["uploaded"], s["remaining"]
     nf = s["needs_fix"]
     total = up["bytes"] + rem["bytes"] + nf["bytes"]
-    pct = (100.0 * up["bytes"] / total) if total else 0.0
-    return {"uploaded_bytes": up["bytes"], "uploaded_files": up["count"], "remaining_bytes": rem["bytes"] + nf["bytes"],
+    # A split video still counts as one file to go, but its pieces already in Google are done bytes
+    # (tester: "Still to go: 28.0 GB" when only 13.9 GB of pieces were left).
+    pieces = min(_pieces_done(db), rem["bytes"] + nf["bytes"])
+    done_bytes = up["bytes"] + pieces
+    pct = (100.0 * done_bytes / total) if total else 0.0
+    return {"uploaded_bytes": done_bytes, "uploaded_files": up["count"],
+            "remaining_bytes": rem["bytes"] + nf["bytes"] - pieces,
             "remaining_files": rem["count"] + nf["count"], "total_bytes": total,
             "big_remaining_bytes": _big_remaining(db, s),
             "percent": round(pct, 2) if total else 0.0,

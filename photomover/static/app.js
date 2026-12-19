@@ -1123,8 +1123,9 @@ function simpleModel(d) {
   m.ring = pr ? pr.percent / 100 : 0; m.ringOpts = again ? { sub: "of the data" } : { icon: "upload" };
   m.msg = h("span", {}, again ? "Still to go: " : "", h("b", {}, `${hn(pr ? pr.remaining_files : total)} photos and videos`),
     ` (${hb(pr ? pr.remaining_bytes : s.ready.bytes)})`, again ? "." : " will go to Google Photos, in albums named after your folders.");
-  m.hint = again ? "It picks up exactly where it stopped." : "Large libraries take a few days. You can pause at any time.";
+  m.hint = again ? "It picks up exactly where it stopped. Added photos to the folder since? Press \"Look for new photos\" first." : "Large libraries take a few days. You can pause at any time.";
   m.acts.push(["upload", again ? "Continue" : "Start moving photos"]);
+  if (again) m.acts.push(["scan", "Look for new photos", true]);
   // Stopped partway: a check of what is already there is a good early look (e.g. how much Google
   // already had in the library).
   if (again && v && v.done_unverified) m.acts.push(["verify", "Check what's moved so far", true]);

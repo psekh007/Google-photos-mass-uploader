@@ -367,3 +367,26 @@ def test_items_already_with_google_do_not_need_the_drive(db, fake, tmp_path, mon
     with db.write() as w:
         w.execute("UPDATE files SET status='uploaded_bytes'")  # bytes with Google, only the add is left
     assert not up._only_disconnected_left()
+
+
+def test_pause_and_stop_are_quiet_while_google_limits_new_items(db, fake, tmp_path, monkeypatch):
+    """Tester finding: while Google refused new items, a paused app kept retrying every 600 s, and
+    Stop sent one more try on its way out."""
+    import types
+
+    a, c, _ = _setup(db, fake, tmp_path, per=1)
+    up = uploader.Uploader(db, c, a, keep_awake=False)
+    calls = []
+    monkeypatch.setattr(up, "_flush_creates", lambda **kw: calls.append(kw))
+    up._create_q.append(types.SimpleNamespace(size=1000, album_id=None, token_at=time.time(), key="x"))
+    up._pause.set()
+    up._maybe_flush_creates()
+    assert calls == [{"albums": None}]  # pausing normally sends what's waiting (tokens age)
+    calls.clear()
+    up._limit_tries = 1  # Google is refusing new items
+    up._maybe_flush_creates()
+    assert calls == []  # paused means quiet
+    up._pause.clear()
+    up._stop.set()
+    up._stop_why = "stopped"
+    assert up._loop() == "stopped" and calls == []  # Stop doesn't try again either
