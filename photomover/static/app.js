@@ -303,8 +303,8 @@ $("quit").onclick = (e) => guarded(e.target, async () => {
   const moving = STATE && STATE.upload && STATE.upload.running;
   const q = moving
     ? "Photos are still moving to Google Photos.\n\nQuit anyway? Moving stops until you start Photo Mover again (it continues where it stopped). To keep it going, press Cancel: you can simply close this window instead."
-    : "Quit Photo Mover? Progress is saved and nothing is lost.";
-  if (!confirm(q)) return;
+    : "";
+  if (q && !confirm(q)) return;  // nothing moving: just quit, no question
   if (ES) ES.close();
   // In the app window: the window itself stops Photo Mover and closes at once.
   if (IN_APP() && window.pywebview.api.quit) {

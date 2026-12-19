@@ -27,7 +27,15 @@ class Api:
     def quit(self) -> bool:
         """Quit from the window: ask the server to stop, then close the window at once, so the app
         is gone from macOS right away (opening it again a second later must start it afresh, not
-        land on this closing window)."""
+        land on this closing window).
+
+        Runs in its own thread and returns at once: pywebview may call this on the main thread,
+        and closing the window from there waits on the main thread itself, so the window froze and
+        the app never exited (real Mac, 885c165)."""
+        threading.Thread(target=self._quit_now, name="window-quit", daemon=True).start()
+        return True
+
+    def _quit_now(self) -> None:
         import urllib.parse
         import urllib.request
 
@@ -39,9 +47,7 @@ class Api:
             urllib.request.urlopen(req, timeout=5).read()
         except Exception:
             log.warning("Could not ask Photo Mover to stop from the window", exc_info=True)
-            return False
         self._destroy()
-        return True
 
     def close_window(self) -> bool:
         # After Quit: close the window right away instead of waiting for the watcher.
