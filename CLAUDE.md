@@ -376,6 +376,11 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-19 (finishing session). "Add more photos…" on the finished screens** (owner request):
+  Almost there / Upload finished / All done now offer "Add more photos…" (folder chooser, then an
+  automatic scan) and, on All done, "Look for new photos". **downloads/ still holds b709f91** on
+  purpose, while the Mac tester runs its round; rebuild the zips after that round.
+
 - **2026-12-19 ~00:20 (finishing session). Native launcher, built-in Google guide, tester fixes (b709f91).**
   - Real Mac: macOS's relaunch right after Open Anyway failed 2 times in 3 with exit 127 *before
     any script line ran*, and the bash start program ran under **Rosetta** (arch=x86_64). Fix:

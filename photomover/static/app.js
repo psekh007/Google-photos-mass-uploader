@@ -1101,7 +1101,7 @@ function simpleModel(d) {
       m.title = "Almost there"; m.ring = 1; m.ringOpts = { done: true, icon: "cloud" };
       m.msg = `Everything is uploaded. Google is still preparing ${hn(v.processing)} video(s); that can take up to an hour.`;
       m.hint = "Photo Mover checks again by itself every 10 minutes while this page is open.";
-      m.acts.push(["verify", "Check now", true]);
+      m.acts.push(["verify", "Check now", true], ["pick", "Add more photos…", true]);
       autoRecheck(d);
       return m;
     }
@@ -1110,12 +1110,13 @@ function simpleModel(d) {
       m.msg = `All ${hn(pr.uploaded_files)} photos and videos are safely in Google Photos, checked one by one.`;
       const known = s.flags && s.flags.matched_existing ? s.flags.matched_existing.count : 0;
       if (known) m.hint = `${hn(known)} of them were already in your Google Photos, so Google kept the copy it had.`;
-      m.acts.push(["pick", "Add more photos…", true], ["report", "Save a report", true]);
+      m.acts.push(["pick", "Add more photos…", true], ["scan", "Look for new photos", true],
+                  ["report", "Save a report", true]);
       return m;
     }
     m.title = "Upload finished!"; m.ring = 1; m.ringOpts = { done: true, icon: "cloud" };
     m.msg = "One last step: let Photo Mover check with Google Photos that every file arrived.";
-    m.acts.push(["verify", "Check everything"]);
+    m.acts.push(["verify", "Check everything"], ["pick", "Add more photos…", true]);
     return m;
   }
   const again = pr && pr.uploaded_files > 0;
