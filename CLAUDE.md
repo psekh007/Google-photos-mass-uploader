@@ -376,12 +376,19 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-19 (finishing session). Quit froze the app window on 885c165 → fixed (f845de2).**
+  `Api.quit` ran on pywebview's main thread and called `win.destroy()` there, which waits on the main
+  thread: the window froze on "Photo Mover has stopped" and the process never exited (the watcher's
+  destroy hung too). Now stop + close run in a thread. **Never call `win.destroy()` from a js_api
+  method directly.** Quit with nothing moving asks no question. Real Mac also showed: the ring updates
+  only while the window is in front (WKWebView throttles hidden pages; harmless), and the speed limit
+  takes whole MB/s only (min 1 MB/s).
+
 - **2026-12-19 (finishing session). "Try now" on the pacing screen** (WSL tester): the pacing card
   shows the next large-video time (`pacing_info()["next_at"]`) and a "Try now" button
   (`/api/upload/try-big-now` → `Uploader.try_big_now()`: the next large video skips the pace once),
   warning that faster adds can make Google pause for hours. Test:
-  `test_try_now_lets_one_large_video_skip_the_pace`. **downloads/ still holds 885c165** while the
-  Mac tester runs that round; rebuild afterwards.
+  `test_try_now_lets_one_large_video_skip_the_pace`. Shipped in the downloads with the next build.
 
 - **2026-12-19 (finishing session). Real-Mac round on b709f91 + fixes (885c165).**
   - PASSED on the real Mac: box on the FIRST launch after Open Anyway (exit-127 gone), native
