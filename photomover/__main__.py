@@ -547,6 +547,7 @@ BACKGROUND_ENV = "PHOTOMOVER_BACKGROUND_CHILD"
 # How long a new start waits for a Photo Mover that is still starting or stopping (a Quit during
 # an upload can take up to about a minute and a half: uploads 45 s, jobs 30 s, backup).
 LOCK_WAIT_S = 120
+WAIT_NOTICE_S = 2.0  # after this long with no window, show a notification
 
 
 def _launch_background(args: argparse.Namespace) -> int:
@@ -574,6 +575,7 @@ def _launch_background(args: argparse.Namespace) -> int:
         # Already running (show it), still starting (wait for it), or still stopping after Quit
         # (wait until it has gone, then start afresh: opening it again right after Quit must work).
         deadline = time.monotonic() + LOCK_WAIT_S
+        told = False
         while lock is None:
             url = uf.read_text().strip() if uf.exists() else ""
             if url and _alive(url):
@@ -582,6 +584,13 @@ def _launch_background(args: argparse.Namespace) -> int:
             if time.monotonic() > deadline:
                 print("Photo Mover is still starting or stopping. Wait a minute, then open it again.")
                 return 1
+            if not told and time.monotonic() > deadline - LOCK_WAIT_S + WAIT_NOTICE_S:
+                told = True  # nothing on screen yet: say why, so nobody thinks it didn't open
+                print("Photo Mover is still finishing closing. It opens by itself in a moment.")
+                if args.window:
+                    from . import mac
+
+                    mac.notify("Photo Mover", "Still finishing closing. It opens by itself in a moment.")
             time.sleep(0.3)
             lock = _acquire_lock()
         log.info("The previous Photo Mover has finished stopping; starting a new one")

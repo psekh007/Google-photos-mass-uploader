@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -456,3 +457,27 @@ def test_rerun_after_success_keeps_files_unique_in_google(env, tmp_path: Path):
     n = len(env.fake.items)
     run(env.uploader())
     assert len(env.fake.items) == n
+
+
+def test_stop_during_an_album_add_still_cuts_hanging_uploads_quickly(env):
+    """Real Mac: Quit while an album-add was running left in-flight uploads going until they
+    finished (~45 s), so the app stayed alive and a quick reopen showed nothing. The uploads
+    must be cut as soon as the album-add has its answer."""
+    big = env.root / "Videos" / "long.mp4"
+    big.write_bytes(os.urandom(3 * 1024 * 1024 + 123))
+    run_pipeline(env.db, [env.sid], keep_awake=False)
+    env.db.conn.execute("UPDATE files SET status='skipped' WHERE relpath <> 'Videos/long.mp4' AND status='ready'")
+    env.fake.hang_seconds = 40
+    env.fake.inject("chunk", None, "hang")  # 1st chunk ok, 2nd hangs
+    up = env.uploader(read_timeout=60, chunk=1024 * 1024)
+    up.start()
+    assert wait_for(lambda: any(s.received >= 1024 * 1024 for s in env.fake.sessions.values()), 20)
+    time.sleep(0.3)
+    fake_create = threading.Thread(target=time.sleep, args=(1.0,), daemon=True)  # an album-add in progress
+    fake_create.start()
+    up._create_thread = fake_create
+    t0 = time.monotonic()
+    up.stop(wait=20)
+    assert not up.running and time.monotonic() - t0 < 15
+    row = env.db.one("SELECT * FROM files WHERE relpath='Videos/long.mp4'")
+    assert row["status"] == "uploading" and row["session_url"]  # resumes from the ledger later

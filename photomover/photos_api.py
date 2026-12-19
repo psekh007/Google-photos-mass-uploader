@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -269,6 +270,24 @@ def file_body(path: str, offset: int, length: int, transfer: Transfer | None = N
 
 # ---------------------------------------------------------------------------- client
 
+def _shutdown_sockets(client: httpx.Client) -> None:
+    """Wake every request still waiting on Google through this client. Closing a client does
+    not interrupt a read blocked in another thread (a Quit then waited for each in-flight upload
+    to time out); shutting the socket down does, and the request fails at once."""
+    try:
+        conns = list(client._transport._pool.connections)  # type: ignore[attr-defined]
+    except Exception:
+        return
+    for c in conns:
+        try:
+            stream = getattr(getattr(c, "_connection", None), "_network_stream", None)
+            sock = getattr(stream, "_sock", None)
+            if sock is not None:
+                sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            log.debug("socket shutdown failed", exc_info=True)
+
+
 TokenProvider = Callable[[bool], str]  # force_refresh -> access token
 
 
@@ -298,6 +317,7 @@ class PhotosClient:
         """Tear down every pooled connection (stall watchdog / network change)."""
         with self._lock:
             old, self._client = self._client, self._new_client()
+        _shutdown_sockets(old)
         try:
             old.close()
         except Exception:

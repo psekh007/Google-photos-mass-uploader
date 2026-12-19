@@ -79,7 +79,14 @@ secrets, personal email addresses, the OAuth client JSON, tokens, ledgers or log
 
 ## 4. Current status (update this section every session)
 
-*Last updated: 2026-12-18 evening (finishing session).*
+*Last updated: 2026-12-19 (finishing session, hand-over).*
+
+**Hand-over state:** the app was tested end to end on a real Mac (macOS 26.6.2, Apple Silicon)
+through many rounds: install, Open Anyway, Move to Applications, Keychain sign-in, uploads, albums,
+dates, videos, close window, Quit mid-upload and resume, reopen right after Quit. The client gets
+`Photo Mover.app` + `How to set up Google.html` + `READ ME FIRST.txt` on a USB stick (no Gatekeeper
+block from a stick). Never tested on a real Mac: the removable-volume Allow prompt and a real USB
+drive (INSTALL-MAC.md tells the owner to click Allow).
 
 **Works and is tested.** About 485 automated tests (all passing), plus Playwright end-to-end runs of the UI
 against the fake Google.
@@ -145,7 +152,9 @@ Photo Mover.command   Launcher (macOS Terminal and WSL). Installs uv/Python/tool
                       none (background + browser; the Terminal window then closes itself),
                       or any CLI subcommand (doctor, selftest, ...).
 Check Setup.command   Runs `doctor` and `selftest` (support tool).
-macapp/PhotoMover     The .app's executable (bash). When started from AppTranslocation or
+macapp/launcher.c     Native universal start program (Contents/MacOS/PhotoMover; binary committed
+                      as macapp/bin/PhotoMover, compiled by CI). Runs Resources/start.sh with bash.
+macapp/PhotoMover     The bash start script, shipped as Contents/Resources/start.sh. When started from AppTranslocation or
                       /Volumes it offers "Move to Applications" (ditto, clears quarantine,
                       reopens; ~/Applications if /Applications isn't writable; same version
                       already there → just opens it). Then runs the launcher with --app-window.
@@ -251,7 +260,7 @@ uploaded_bytes, done, failed, verified`). The file becomes `done` when all its p
   - `start_at_login` (true)
   - `work_dir`, `work_dir_max_gb` (40), `min_free_gb` (15)
   - `concurrency` / `concurrency_auto`, `bandwidth_limit_mbps`
-  - `expected_domain` (studentrelief.ca)
+  - `expected_domain` (empty: the client uses their own Google account)
 - kv `avg_upload_bps`: slow-moving average upload speed (saved every 2 min while uploading),
   used by the time-left estimate when the live speed is 0 (waiting, pacing, restarted).
 
@@ -375,6 +384,22 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 9. Optional: a menu-bar status item for the Mac app.
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
+
+- **2026-12-19 (finishing session). Quit mid-upload took ~45 s → fixed; hand-over.**
+  - Real Mac on f845de2: Quit closes the window at once (PASS), idle Quit asks nothing and exits in
+    1.4 s (PASS), interrupted files resumed and the albums are right in Google Photos (owner checked).
+    But the server stayed alive ~46 s after a mid-upload Quit, so a quick reopen showed nothing.
+  - Cause: `PhotosClient.reset_connections()` closed the httpx client, which does **not** wake a read
+    blocked in another thread, so Stop waited for each in-flight request to time out (the old
+    `test_resumable_interrupted...` silently took 30 s). Now `_shutdown_sockets()` shuts the pooled
+    sockets down first (uses httpx/httpcore private attributes, pinned in uv.lock: httpx 0.29.0,
+    httpcore 1.0.9; the test fails if they change). Also: Stop during an album-add cuts uploads as
+    soon as the add has its answer; `_finish_run` resets connections before joining workers; a reopen
+    that must wait for the previous instance shows a notification after 2 s. Test:
+    `test_stop_during_an_album_add_still_cuts_hanging_uploads_quickly`. Full suite 490 passed.
+  - Design kept (tester asked): after the person's own Stop/Quit there is no auto-continue; reopening
+    shows "Ready to continue". Auto-resume is only for crashes, power loss and restarts.
+  - USB-stick test not possible on the test Mac (owner); delivered as is.
 
 - **2026-12-19 (finishing session). Quit froze the app window on 885c165 → fixed (f845de2).**
   `Api.quit` ran on pywebview's main thread and called `win.destroy()` there, which waits on the main

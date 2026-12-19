@@ -231,6 +231,18 @@ class Uploader:
         # duplicate empty album. The create thread finishes its current call, then stops.
         if not self._create_running():
             self.client.reset_connections()
+        else:
+            # Once the album-add in progress has its answer, cut the uploads still sending bytes
+            # (otherwise a Quit waits for each in-flight file to finish: ~45 s on the real Mac).
+            ct = self._create_thread
+
+            def _cut_after_create() -> None:
+                if ct is not None:
+                    ct.join(timeout=600)
+                if self._stop.is_set() and self._inflight:
+                    self.client.reset_connections()
+
+            threading.Thread(target=_cut_after_create, name="stop-cut", daemon=True).start()
         if wait:
             self.join(wait)
 
@@ -304,6 +316,8 @@ class Uploader:
         self._abort.set()
         # One shared deadline (joining each worker for 30 s in turn could take many minutes).
         deadline = time.monotonic() + 60
+        if self._workers and not self._create_running():
+            self.client.reset_connections()  # in-flight byte streams end now, not when the file is sent
         for t in list(self._workers.values()):
             t.join(timeout=max(0.1, deadline - time.monotonic()))
         if self._create_thread is not None:
