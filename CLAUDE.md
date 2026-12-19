@@ -385,6 +385,17 @@ git archive --format=zip --prefix=photo-mover/ -o photo-mover.zip HEAD
 
 ## 10. Handoff log (newest first; add an entry at the end of every session)
 
+- **2026-12-19 (finishing session). WSL end-of-run summary (ab77555): full PASS.** 3,690 files /
+  181.2 GB on the trial folder: 3,640 verified (180.0 GB) incl. all 4 videos over 10 GB (8 pieces),
+  46 duplicates, 4 skipped (2 not media, 2 too small), 0 failed, 0 missing. ~31 h wall clock: photos
+  and normal videos (~120 GB) in the first ~8 h, the rest was the last ~50 GB of split video under
+  Google's concurrent-write block. Requests: 4,833 / 230 / 4 per day. Part 3's upload token was
+  accepted ~24.5 h after upload (no re-upload). A 3 h pause was followed by a clean resume and the
+  block lifting (2 h of silence earlier did not lift it; inconclusive). Google took ~2 h to finish
+  processing the 7.59 GB piece (the 2 h verify grace fits). The owner had the tester delete the trial
+  folder's files afterwards. Not done: diagnostics zip on WSL, keep-alive exit after Quit. No code
+  change: final download stays 274c2ee.
+
 - **2026-12-19 (finishing session). Quit mid-upload took ~45 s → fixed; hand-over.**
   - Real Mac on f845de2: Quit closes the window at once (PASS), idle Quit asks nothing and exits in
     1.4 s (PASS), interrupted files resumed and the albums are right in Google Photos (owner checked).
