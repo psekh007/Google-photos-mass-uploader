@@ -333,7 +333,7 @@ def test_photos_disabled_blocks_with_explanation(env):
     up = env.uploader()
     up.start()
     assert wait_for(lambda: up.phase == "blocked", 30), (up.phase, up.message)
-    assert "SETUP.md" in up.message
+    assert "How to set up Google" in up.message
     up.stop(wait=30)
 
 

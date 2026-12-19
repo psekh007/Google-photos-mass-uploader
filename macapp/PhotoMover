@@ -1,5 +1,6 @@
 #!/bin/bash
-# Photo Mover.app's start program. It runs the same setup as "Photo Mover.command" (first run:
+# Photo Mover.app's start script (Contents/Resources/start.sh, run by the native start program
+# Contents/MacOS/PhotoMover built from macapp/launcher.c; older builds ran this file directly). It runs the same setup as "Photo Mover.command" (first run:
 # installs a private Python, packages and helper tools into ~/PhotoMover), without a Terminal
 # window, then starts Photo Mover in the background and shows its window. Closing the window never
 # stops an upload; only Quit inside Photo Mover does.
@@ -27,7 +28,7 @@ main() {
     case "$SELF" in /*) ;; *) SELF="$PWD/$SELF" ;; esac
     for try in 1 2 3 4 5 6 7 8; do
         APP="$(cd -- "$(dirname -- "$SELF")/../.." 2>>"$LOG" && pwd -P)"
-        [ -n "$APP" ] || APP="${SELF%/Contents/MacOS/*}"
+        [ -n "$APP" ] || APP="${SELF%/Contents/*}"
         APP_DIR="$APP/Contents/Resources/app"
         [ -r "$APP_DIR/Photo Mover.command" ] && break
         log "app files not readable yet at '$APP' (try $try); waiting"

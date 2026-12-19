@@ -104,7 +104,16 @@ def build() -> Path:
     (proj / "VERSION").write_text(ver + "\n")
     shutil.copytree(ROOT / "photomover", proj / "photomover",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    shutil.copy2(ROOT / "macapp" / "PhotoMover", app / "Contents" / "MacOS" / "PhotoMover")
+    exe = app / "Contents" / "MacOS" / "PhotoMover"
+    native = ROOT / "macapp" / "bin" / "PhotoMover"
+    if native.exists():
+        # Native start program (universal Mach-O, from macapp/launcher.c) that runs the script:
+        # no Rosetta needed on Apple Silicon, and a plain message if the script can't be read.
+        shutil.copy2(native, exe)
+        exe.chmod(0o755)
+        shutil.copy2(ROOT / "macapp" / "PhotoMover", res / "start.sh")
+    else:
+        shutil.copy2(ROOT / "macapp" / "PhotoMover", exe)
     icon = make_icon(proj / "photomover" / "static" / "icon.png")
     icon.save(res / "AppIcon.icns", sizes=[(16, 16), (32, 32), (64, 64), (128, 128), (256, 256), (512, 512),
                                            (1024, 1024)])

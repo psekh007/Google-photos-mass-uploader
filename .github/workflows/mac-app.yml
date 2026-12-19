@@ -19,6 +19,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Compile the native start program (universal arm64 + x86_64)
+        run: |
+          mkdir -p macapp/bin
+          clang -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 -Os -Wall -Werror \
+            -o macapp/bin/PhotoMover macapp/launcher.c
+          lipo -info macapp/bin/PhotoMover
+          codesign -dv macapp/bin/PhotoMover 2>&1 | head -3 || true
+          shasum -a 256 macapp/bin/PhotoMover
+
       - name: Build Photo Mover.app
         run: |
           python3 -m venv "$RUNNER_TEMP/bv"
@@ -31,6 +40,9 @@ jobs:
           rm -rf "/Applications/Photo Mover.app"
           cp -R "$RUNNER_TEMP/unzipped/Photo Mover.app" /Applications/
           test -x "/Applications/Photo Mover.app/Contents/MacOS/PhotoMover"
+          # A native (Mach-O) start program, so Apple Silicon Macs don't need Rosetta.
+          file "/Applications/Photo Mover.app/Contents/MacOS/PhotoMover" | tee /dev/stderr | grep -q "Mach-O universal"
+          test -r "/Applications/Photo Mover.app/Contents/Resources/start.sh"
           plutil -lint "/Applications/Photo Mover.app/Contents/Info.plist"
 
       - name: First start (setup + background server, no window)
@@ -102,6 +114,7 @@ jobs:
           path: |
             dist/Photo-Mover-mac.zip
             dist/Photo-Mover-Mac-test-kit.zip
+            macapp/bin/PhotoMover
             ${{ runner.temp }}/kit-results/
             ${{ runner.temp }}/window.png
             ~/PhotoMover/logs/
